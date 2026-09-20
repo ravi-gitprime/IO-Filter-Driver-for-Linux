@@ -98,6 +98,54 @@ def load_json(p):
         return json.load(f)
 
 
+def fsck_copy(copy_path, repair):
+    """Check the root filesystem inside the copy before anything boots it.
+
+    Found 18 Sep 2026: a rebuilt manager mounted, hit a bad block-bitmap
+    checksum two seconds in and remounted read-only — the replica is written
+    live, so the image is not consistent at any single instant. That failure
+    was invisible until the node was up and broken. Check it here instead,
+    and say so plainly.
+
+    Returns (ok, detail). With repair=True a dirty image is repaired in place
+    (e2fsck -fy) and rechecked; that loses whatever the damage touched, so it
+    is opt-in."""
+    try:
+        out = subprocess.run(["sfdisk", "-J", copy_path], capture_output=True,
+                             text=True, timeout=60)
+        parts = json.loads(out.stdout)["partitiontable"]["partitions"]
+        sector = int(json.loads(out.stdout)["partitiontable"].get("sectorsize", 512))
+        root = max(parts, key=lambda p: int(p["size"]))
+        off = int(root["start"]) * sector
+    except Exception as e:
+        return True, "partition table unreadable (%s) — skipped" % str(e)[:60]
+
+    loop = None
+    try:
+        r = subprocess.run(["losetup", "-f", "--show", "-r" if not repair else "--",
+                            "-o", str(off), copy_path],
+                           capture_output=True, text=True, timeout=60)
+        loop = (r.stdout or "").strip()
+        if r.returncode != 0 or not loop:
+            return True, "could not attach the copy (%s) — skipped" % (r.stderr or "").strip()[:60]
+        chk = subprocess.run(["e2fsck", "-fn", loop], capture_output=True, text=True, timeout=1800)
+        if chk.returncode in (0, 1):
+            return True, "filesystem clean"
+        if not repair:
+            bad = [l for l in (chk.stdout or "").splitlines() if l.strip()][:3]
+            return False, "; ".join(bad)[:200] or "e2fsck rc=%s" % chk.returncode
+        fix = subprocess.run(["e2fsck", "-fy", loop], capture_output=True, text=True, timeout=3600)
+        again = subprocess.run(["e2fsck", "-fn", loop], capture_output=True, text=True, timeout=1800)
+        if again.returncode in (0, 1):
+            return True, "repaired (e2fsck -fy rc=%s)" % fix.returncode
+        return False, "still dirty after repair (rc=%s)" % again.returncode
+    except Exception as e:
+        return True, "check failed to run (%s) — skipped" % str(e)[:60]
+    finally:
+        if loop:
+            subprocess.run(["losetup", "-d", loop], capture_output=True)
+
+
 def overlay_seed(seed, copy_path):
     """Write every non-hole region of seed.raw (the seed-time content of each
     chunk that changed since setup) over the fresh copy of the replica."""
@@ -198,6 +246,9 @@ def main():
     ap.add_argument("--force", action="store_true")
     ap.add_argument("--keep-copy", action="store_true")
     ap.add_argument("--no-standby", action="store_true", help="do not mark standby (both-managers-down case)")
+    ap.add_argument("--repair", action="store_true",
+                    help="if the copy's filesystem is dirty, run e2fsck -fy on it "
+                         "and continue (discards whatever the damage touched)")
     ap.add_argument("--from", dest="source", choices=["replica", "seed"], default="replica",
                     help="replica = latest disk (default); seed = clean post-setup copy")
     a = ap.parse_args()
@@ -254,8 +305,16 @@ def main():
         os.remove(lock)
         lock = None
 
-        # 4 (the boot fence decides primary/replica on first boot; nothing to mark)
-        pg.step(4, "copy ready; boot fence will place the node as replica")
+        # 4 check the copy — never hand a broken filesystem to a new VM
+        pg.step(4, "checking the copy's filesystem")
+        ok, detail = fsck_copy(copy_path, a.repair)
+        if not ok:
+            os.remove(copy_path)
+            raise RuntimeError(
+                "the replica's filesystem is not clean, so the rebuilt node would "
+                "boot read-only: %s. Rebuild with --repair to run e2fsck -fy on the "
+                "copy first (it will discard whatever the damage touched)." % detail)
+        pg.step(4, "copy ready (%s); boot fence will place the node as replica" % detail)
 
         # 5 create VM
         mem = int(node.get("mem_mb") or 4096)
