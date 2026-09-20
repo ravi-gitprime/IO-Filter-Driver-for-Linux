@@ -416,8 +416,15 @@ class Daemon:
         the writer is idle); postgres handles that, and heal-standby brings
         the DB forward from the peer afterwards, so the replica does not need
         to be current — only safe."""
-        if self.paused() or self.recovery_active() or self.base_progress:
-            return                                   # not a settled moment
+        why = ("rebuild lock" if self.paused() else
+               "bitmap recovery running" if self.recovery_active() else
+               "base copy running" if self.base_progress else None)
+        if why:
+            # Silent skips cost a day: nothing fired for 12h and the log said
+            # nothing at all. Say it, and wait a cycle before trying again.
+            log("consistent point deferred: %s" % why)
+            self.last_consistent = time.time() - max(0.0, self.consistent_sec - 60)
+            return
         t0 = time.time()
         frozen = False
         try:
@@ -607,6 +614,10 @@ class Daemon:
             self.base_thread.start()
         if self.seed_required:
             log("waiting for seed (setup stage seed_mgr_replica); no base copy")
+
+        log("consistent point: every %.0fs (freeze cap %.0fs)"
+            % (self.consistent_sec, self.freeze_cap_sec) if self.consistent_sec > 0
+            else "consistent point: disabled")
 
         poll = select.poll()
         poll.register(self.cdp_fd, select.POLLIN)
