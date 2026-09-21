@@ -33,7 +33,7 @@ Config /etc/rkcdp/rkcdp.conf (JSON):
   cycle_sec       1.0      fsync + status interval
   base_copy_mbps  15       throttle for base copy and bitmap recovery
   consistent_sec  3600     how often to take a consistent point (0 = never)
-  freeze_cap_sec  30       longest the filesystem may stay frozen for one
+  freeze_cap_sec  5        longest the filesystem may stay frozen for one
 """
 import fcntl
 import json
@@ -307,7 +307,7 @@ class Daemon:
         self.recovery_thread = None
         self.recovery_queue = []        # gap seqs waiting for a recovery run
         self.consistent_sec = float(conf.get("consistent_sec") or 3600)
-        self.freeze_cap_sec = float(conf.get("freeze_cap_sec") or 30)
+        self.freeze_cap_sec = float(conf.get("freeze_cap_sec") or 5)
         self.last_consistent = 0.0
         self.gap_seen = None
         self.last_seq = None
@@ -425,20 +425,41 @@ class Daemon:
             log("consistent point deferred: %s" % why)
             self.last_consistent = time.time() - max(0.0, self.consistent_sec - 60)
             return
+        # 20 Sep 2026: the old version fsync'd replica.raw — on NFS — while /
+        # was frozen. With the share saturated by a rebuild that fsync never
+        # returned, the finally-thaw never ran, and the manager's root stayed
+        # frozen: journald, timesyncd and systemctl hung until a manual
+        # `fsfreeze -u /`. Two rules now:
+        #   1. nothing that can wait on the share happens while frozen
+        #      (read the ring, apply to the page cache; fsync after the thaw)
+        #   2. a watchdog thread thaws / at the cap no matter what the main
+        #      thread is stuck in. If it fires, the point is abandoned.
         t0 = time.time()
-        frozen = False
+        wd_fired = threading.Event()
+        thawed = threading.Event()
+
+        def _thaw():
+            if not thawed.is_set():
+                thawed.set()
+                subprocess.run(["fsfreeze", "-u", "/"], capture_output=True, timeout=10)
+
+        def _watchdog():
+            if not thawed.wait(self.freeze_cap_sec):
+                wd_fired.set()
+                _thaw()
+                log("consistent point: freeze exceeded %.0fs cap — thawed by watchdog"
+                    % self.freeze_cap_sec)
+
+        r = subprocess.run(["fsfreeze", "-f", "/"], capture_output=True, text=True, timeout=10)
+        if r.returncode != 0:
+            log("consistent point: freeze refused (%s)" % (r.stderr or "").strip()[:80])
+            return
+        threading.Thread(target=_watchdog, daemon=True).start()
+        seq = None
         try:
-            r = subprocess.run(["fsfreeze", "-f", "/"], capture_output=True, text=True,
-                               timeout=self.freeze_cap_sec)
-            if r.returncode != 0:
-                log("consistent point: freeze refused (%s)" % (r.stderr or "").strip()[:80])
-                return
-            frozen = True
-            # Drain what the freeze flushed: the kernel ring holds it already,
-            # we only have to read it out and apply it before thawing.
             deadline = t0 + self.freeze_cap_sec
             pending = b""
-            while time.time() < deadline:
+            while time.time() < deadline and not wd_fired.is_set():
                 try:
                     data = os.read(self.cdp_fd, READ_SZ)
                 except (BlockingIOError, OSError):
@@ -446,12 +467,18 @@ class Daemon:
                 if not data:
                     break
                 pending = self.consume(pending + data)
-            self.replica.fsync()
             seq = self.last_seq
         finally:
-            if frozen:
-                subprocess.run(["fsfreeze", "-u", "/"], capture_output=True)
+            _thaw()
         held = time.time() - t0
+        try:
+            self.replica.fsync()                  # after the thaw, on purpose
+        except Exception as e:
+            log("consistent point abandoned: fsync failed (%s)" % e)
+            return
+        if wd_fired.is_set():
+            log("consistent point abandoned: freeze hit the %.0fs cap" % self.freeze_cap_sec)
+            return
         if self.recovery_queue or self.recovery_active():
             log("consistent point abandoned: a gap appeared during the freeze")
             return
