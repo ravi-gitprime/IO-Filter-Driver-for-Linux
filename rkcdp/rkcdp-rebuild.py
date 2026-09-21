@@ -29,6 +29,13 @@ import subprocess
 import sys
 import time
 
+
+def log(msg):
+    # overlay_seed() has called log() since b2e35ce but this script never
+    # defined it, so "Clean seed" crashed the moment the overlay finished.
+    sys.stderr.write("rkcdp-rebuild: %s\n" % msg)
+    sys.stderr.flush()
+
 TOTAL = 6
 
 
