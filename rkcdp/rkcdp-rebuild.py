@@ -120,20 +120,28 @@ def fsck_copy(copy_path, repair):
     except Exception as e:
         return True, "partition table unreadable (%s) — skipped" % str(e)[:60]
 
+    # The copy is ours, so attach it writable: a crash-consistent image
+    # always carries a journal to replay and orphan inodes to clear — the
+    # kernel does both at mount. `e2fsck -fn` skips the replay and reports
+    # them as errors (first rebuild with this check failed on exactly that:
+    # "Deleted inode ... has zero dtime"). So do what a boot does first —
+    # `e2fsck -fp` (preen: journal replay + the safe automatic fixes only)
+    # — and treat only what preen refuses (exit 4) as real damage.
     loop = None
     try:
-        r = subprocess.run(["losetup", "-f", "--show", "-r" if not repair else "--",
-                            "-o", str(off), copy_path],
+        r = subprocess.run(["losetup", "-f", "--show", "-o", str(off), copy_path],
                            capture_output=True, text=True, timeout=60)
         loop = (r.stdout or "").strip()
         if r.returncode != 0 or not loop:
             return True, "could not attach the copy (%s) — skipped" % (r.stderr or "").strip()[:60]
-        chk = subprocess.run(["e2fsck", "-fn", loop], capture_output=True, text=True, timeout=1800)
-        if chk.returncode in (0, 1):
-            return True, "filesystem clean"
+        pre = subprocess.run(["e2fsck", "-fp", loop], capture_output=True, text=True, timeout=1800)
+        if pre.returncode in (0, 1):
+            return True, ("filesystem clean" if pre.returncode == 0
+                          else "journal replayed / safe fixes applied, filesystem clean")
         if not repair:
-            bad = [l for l in (chk.stdout or "").splitlines() if l.strip()][:3]
-            return False, "; ".join(bad)[:200] or "e2fsck rc=%s" % chk.returncode
+            lines = [l for l in ((pre.stdout or "") + (pre.stderr or "")).splitlines()
+                     if l.strip() and "UNEXPECTED INCONSISTENCY" not in l][:3]
+            return False, "; ".join(lines)[:200] or "e2fsck -p rc=%s" % pre.returncode
         fix = subprocess.run(["e2fsck", "-fy", loop], capture_output=True, text=True, timeout=3600)
         again = subprocess.run(["e2fsck", "-fn", loop], capture_output=True, text=True, timeout=1800)
         if again.returncode in (0, 1):
