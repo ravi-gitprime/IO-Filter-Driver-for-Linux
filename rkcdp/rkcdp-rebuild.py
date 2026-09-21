@@ -290,6 +290,24 @@ def main():
         last_seq = status.get("last_seq")
         last_time = status.get("last_time")
 
+        # Check BEFORE copying: a dirty replica fails in a minute instead of
+        # after the whole copy. Writes are paused (lock above), so the file is
+        # still. "Latest" copies it byte for byte, so this one check covers the
+        # copy too. Clean seed changes the copy afterwards (seed chunks are laid
+        # over it) and --repair can only fix the copy, never the live replica,
+        # so those two are checked after the copy instead.
+        precheck = a.source == "replica" and not a.repair
+        if precheck:
+            pg.step(2, "checking the replica's filesystem before copying")
+            ok, detail = fsck_copy(replica, False)
+            if not ok:
+                raise RuntimeError(
+                    "the replica's filesystem is not clean, so a rebuilt node would "
+                    "boot read-only: %s. Nothing was copied. Rebuild with --repair to "
+                    "copy it and run e2fsck -fy on the copy (discards whatever the "
+                    "damage touched)." % detail)
+            pg.step(2, "replica %s" % detail)
+
         # 3 copy
         ts = time.strftime("%Y%m%d-%H%M%S")
         rdir = os.path.join(a.journal, "rebuild")
@@ -305,15 +323,17 @@ def main():
         os.remove(lock)
         lock = None
 
-        # 4 check the copy — never hand a broken filesystem to a new VM
-        pg.step(4, "checking the copy's filesystem")
-        ok, detail = fsck_copy(copy_path, a.repair)
-        if not ok:
-            os.remove(copy_path)
-            raise RuntimeError(
-                "the replica's filesystem is not clean, so the rebuilt node would "
-                "boot read-only: %s. Rebuild with --repair to run e2fsck -fy on the "
-                "copy first (it will discard whatever the damage touched)." % detail)
+        # 4 seed overlay / repair change the copy: check that instead
+        if precheck:
+            detail = "checked before copying"
+        else:
+            pg.step(4, "checking the copy's filesystem")
+            ok, detail = fsck_copy(copy_path, a.repair)
+            if not ok:
+                os.remove(copy_path)
+                raise RuntimeError(
+                    "the copy's filesystem is not clean, so the rebuilt node would "
+                    "boot read-only: %s." % detail)
         pg.step(4, "copy ready (%s); boot fence will place the node as replica" % detail)
 
         # 5 create VM
