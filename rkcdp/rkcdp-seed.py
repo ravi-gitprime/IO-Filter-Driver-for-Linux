@@ -226,12 +226,19 @@ def main():
         m["size"] = total
         write_json(mp, m)
         progress("drain", None, "waiting for rkcdpd to drain changes since boot")
+        # rkcdpd must be running to drain; it was stopped by hand once and this
+        # step read a stale status.json (state CDP from hours earlier) and
+        # reported "protected" for a node nothing was protecting.
+        subprocess.run(["systemctl", "start", "rkcdpd"], capture_output=True)
+        seed_t = now
 
         # 5. wait for CDP; no cap — a live daemon is progress, only a dead
         #    one (no status update for 5 min) or a failure state ends this
         st_path = os.path.join(nd, "status.json")
         while True:
             st = load_json(st_path, {}) or {}
+            if float(st.get("time") or 0) < seed_t:
+                st = {}                      # older than this seed: not evidence
             state = st.get("state")
             if state == "CDP":
                 progress("done", 100, "protected")

@@ -663,7 +663,12 @@ class Daemon:
                 if line.startswith("MemTotal:"):
                     mem_kb = int(line.split()[1])
         return {"hostname": socket.gethostname(), "device": self.conf["device"], "disk_bytes": self.size,
-                "cpus": os.cpu_count(), "mem_mb": mem_kb // 1024, "macs": macs,
+                # MemTotal is what the kernel keeps after reserving firmware/
+                # ACPI space, ~100-200 MB under the VM's configured RAM
+                # (4096 showed as 3911; a rebuild of that showed 3725). Round
+                # up to the next 256 MB so the rebuilt VM gets what the
+                # original was given.
+                "cpus": os.cpu_count(), "mem_mb": -(-(mem_kb // 1024) // 256) * 256, "macs": macs,
                 "ips": run(["hostname", "-I"], check=False).stdout.split(),
                 "firmware": "efi" if os.path.exists("/sys/firmware/efi") else "bios", "time": time.time()}
 
