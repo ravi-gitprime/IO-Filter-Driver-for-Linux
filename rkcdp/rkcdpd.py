@@ -276,12 +276,14 @@ class Daemon:
         self.freeze_cap_sec = float(conf.get("freeze_cap_sec") or 30)
         self.manifest_path = os.path.join(self.root, "manifest.json")
         self.status_path = os.path.join(self.root, "status.json")
-        # pending.bin holds every record between consistent points. It is on
-        # LOCAL disk on purpose: it is read during the consistent point and
-        # must never wait on the share.
-        local = "/var/lib/rkcdp"
-        os.makedirs(local, exist_ok=True)
-        self.pending_path = os.path.join(local, "pending-%s.bin" % conf["node"])
+        # pending.bin holds every record between consistent points. It MUST
+        # live on the share, never on this node's disk: the root disk is under
+        # dm-cdp, so a parked record written locally is itself captured as a
+        # new record, which is parked, which is captured... 29 Sep 2026 that
+        # loop filled a 40 GB root in five minutes and took postgres down.
+        # Replay happens before the freeze, so reading it here never stalls
+        # a frozen root.
+        self.pending_path = os.path.join(self.root, "pending.bin")
         self.stable_mode = self.consistent_sec > 0
         self.recovery_path = os.path.join(self.root, "recovery.json")
         self.lock_path = os.path.join(self.root, ".rebuild.lock")
