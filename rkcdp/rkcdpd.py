@@ -317,6 +317,10 @@ class Daemon:
         self.last_consistent = 0.0
         self.gap_seen = None
         self.last_seq = None
+        # seq of the last consistent point survives restarts via the manifest,
+        # so a point taken before any new record still has a real seq
+        prev = (self.manifest.get("consistent") or {}).get("seq")
+        self.last_seq = prev if isinstance(prev, int) else None
         self.last_time = None
         self.records = 0
         self.bytes = 0
@@ -500,6 +504,12 @@ class Daemon:
         held = time.time() - t0
         if wd_fired.is_set():
             log("consistent point abandoned: freeze hit the %.0fs cap" % self.freeze_cap_sec)
+            return
+        if seq is None:
+            # nothing applied yet since seeding and no earlier point to carry:
+            # there is no seq to stand behind, so no point
+            log("consistent point skipped: no records applied yet")
+            self.last_consistent = time.time()
             return
         self.manifest["consistent"] = {"seq": seq, "time": time.time(), "held_sec": round(held, 2)}
         write_json(self.manifest_path, self.manifest)
