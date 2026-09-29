@@ -33,7 +33,7 @@ Config /etc/rkcdp/rkcdp.conf (JSON):
   cycle_sec       1.0      fsync + status interval
   base_copy_mbps  15       throttle for base copy and bitmap recovery
   consistent_sec  3600     how often to take a consistent point (0 = never)
-  freeze_cap_sec  5        longest the filesystem may stay frozen for one
+  freeze_cap_sec  30       longest the filesystem may stay frozen for one
 """
 import fcntl
 import json
@@ -272,9 +272,17 @@ class Daemon:
         self.conf = conf
         self.root = os.path.join(conf["journal"], conf["node"])
         os.makedirs(self.root, exist_ok=True)
+        self.consistent_sec = float(conf.get("consistent_sec") or 3600)
+        self.freeze_cap_sec = float(conf.get("freeze_cap_sec") or 30)
         self.manifest_path = os.path.join(self.root, "manifest.json")
         self.status_path = os.path.join(self.root, "status.json")
-        self.pending_path = os.path.join(self.root, "pending.bin")
+        # pending.bin holds every record between consistent points. It is on
+        # LOCAL disk on purpose: it is read during the consistent point and
+        # must never wait on the share.
+        local = "/var/lib/rkcdp"
+        os.makedirs(local, exist_ok=True)
+        self.pending_path = os.path.join(local, "pending-%s.bin" % conf["node"])
+        self.stable_mode = self.consistent_sec > 0
         self.recovery_path = os.path.join(self.root, "recovery.json")
         self.lock_path = os.path.join(self.root, ".rebuild.lock")
         self.mbps = conf.get("base_copy_mbps") or 0
@@ -306,8 +314,6 @@ class Daemon:
         self.base_progress = {}
         self.recovery_thread = None
         self.recovery_queue = []        # gap seqs waiting for a recovery run
-        self.consistent_sec = float(conf.get("consistent_sec") or 3600)
-        self.freeze_cap_sec = float(conf.get("freeze_cap_sec") or 5)
         self.last_consistent = 0.0
         self.gap_seen = None
         self.last_seq = None
@@ -434,6 +440,21 @@ class Daemon:
         #      (read the ring, apply to the page cache; fsync after the thaw)
         #   2. a watchdog thread thaws / at the cap no matter what the main
         #      thread is stuck in. If it fires, the point is abandoned.
+        # Order matters:
+        #   1. replay pending.bin into replica.raw — NOT frozen, takes as long
+        #      as it takes; new records keep parking behind it
+        #   2. freeze / — only to fsync the replica and stamp the seq — thaw
+        # The freeze holds only for the fsync, so the cap is rarely hit; a
+        # watchdog thread thaws at the cap regardless.
+        if self.stable_mode:
+            try:
+                self.apply_pending()
+            except Exception as e:
+                log("consistent point abandoned: replay failed (%s)" % e)
+                return
+            if self.recovery_queue or self.recovery_active():
+                log("consistent point abandoned: a gap appeared during replay")
+                return
         t0 = time.time()
         wd_fired = threading.Event()
         thawed = threading.Event()
@@ -457,30 +478,28 @@ class Daemon:
         threading.Thread(target=_watchdog, daemon=True).start()
         seq = None
         try:
-            deadline = t0 + self.freeze_cap_sec
-            pending = b""
-            while time.time() < deadline and not wd_fired.is_set():
-                try:
-                    data = os.read(self.cdp_fd, READ_SZ)
-                except (BlockingIOError, OSError):
-                    data = b""
-                if not data:
-                    break
-                pending = self.consume(pending + data)
+            if not self.stable_mode:
+                deadline = t0 + self.freeze_cap_sec
+                pending = b""
+                while time.time() < deadline and not wd_fired.is_set():
+                    try:
+                        data = os.read(self.cdp_fd, READ_SZ)
+                    except (BlockingIOError, OSError):
+                        data = b""
+                    if not data:
+                        break
+                    pending = self.consume(pending + data)
             seq = self.last_seq
+            self.replica.fsync()
+        except Exception as e:
+            log("consistent point abandoned: fsync failed (%s)" % e)
+            _thaw()
+            return
         finally:
             _thaw()
         held = time.time() - t0
-        try:
-            self.replica.fsync()                  # after the thaw, on purpose
-        except Exception as e:
-            log("consistent point abandoned: fsync failed (%s)" % e)
-            return
         if wd_fired.is_set():
             log("consistent point abandoned: freeze hit the %.0fs cap" % self.freeze_cap_sec)
-            return
-        if self.recovery_queue or self.recovery_active():
-            log("consistent point abandoned: a gap appeared during the freeze")
             return
         self.manifest["consistent"] = {"seq": seq, "time": time.time(), "held_sec": round(held, 2)}
         write_json(self.manifest_path, self.manifest)
@@ -511,7 +530,14 @@ class Daemon:
     def consume(self, buf):
         """Apply or park every complete record in buf. Returns the unconsumed tail."""
         off = 0
-        park = self.paused()
+        # Stable mode: EVERY record is parked and applied only at the next
+        # consistent point, so replica.raw never changes between points and is
+        # always the last stable image. Found 20-21 Sep 2026: applying records
+        # as they arrive left replica.raw as a smear across time that failed
+        # e2fsck at rest ("Duplicate or bad block in use") and rebuilt nodes
+        # went read-only seconds after boot. The seed image (never touched by
+        # live applies) rebuilt clean.
+        park = self.paused() or self.stable_mode
         parked = bytearray()
         for r, payload in dmcdp.iter_records(buf):
             if r.flags & dmcdp.F_GAP_BEFORE and r.seq != self.gap_seen:
@@ -674,7 +700,8 @@ class Daemon:
             if self.recovery_queue and not self.recovery_active() and not self.base_progress:
                 self.start_recovery(self.recovery_queue.pop(0))
             # recovery finished / rebuild lock gone -> apply what was parked
-            if not self.paused() and os.path.exists(self.pending_path):
+            # (stable mode applies only at consistent points)
+            if not self.paused() and not self.stable_mode and os.path.exists(self.pending_path):
                 self.apply_pending()
 
             now = time.time()
