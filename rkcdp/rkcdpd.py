@@ -317,6 +317,7 @@ class Daemon:
         self.recovery_thread = None
         self.recovery_queue = []        # gap seqs waiting for a recovery run
         self.last_consistent = 0.0
+        self.last_zero_sweep = 0.0
         self.gap_seen = None
         self.last_seq = None
         # seq of the last consistent point survives restarts via the manifest,
@@ -338,7 +339,10 @@ class Daemon:
             self.deferred = []
         dev.seek(off)
         buf = dev.read(n)
-        if buf and not (skip_zero is not None and buf == skip_zero[:len(buf)]):
+        if buf and skip_zero is not None and buf == skip_zero[:len(buf)]:
+            # all-zero on the source: don't write 4 MB of zeros, free the range
+            self.replica.punch(off, len(buf))
+        elif buf:
             self.replica.pwrite(buf, off)
         with self.lock:
             self.copying = None
@@ -389,13 +393,14 @@ class Daemon:
         self.recovery_thread.start()
 
     def recover(self, rec):
+        zero_chunk = bytes(COPY_CHUNK)   # 29 Sep: a recovery after --repair wrote 26 GB of zeros
         thr = Throttle(self.mbps)
         total = 0
         with open(self.dm_dev, "rb", buffering=0) as dev:
             for sector, nsect in rec["extents"]:
                 off, remaining = sector * 512, nsect * 512
                 while remaining and not stop:
-                    n = self.copy_chunk(dev, off, min(remaining, COPY_CHUNK))
+                    n = self.copy_chunk(dev, off, min(remaining, COPY_CHUNK), skip_zero=zero_chunk)
                     if not n:
                         break
                     off += n
@@ -517,6 +522,33 @@ class Daemon:
         write_json(self.manifest_path, self.manifest)
         self.last_consistent = time.time()
         log("consistent point at seq %s (froze %.2fs)" % (seq, held))
+        # Once a day, give back the zeros: a bitmap recovery used to write
+        # every dirty chunk even when it was all zero (tgt11's replica went
+        # 14 -> 40 GB on the share). Records are parked while this runs, so
+        # replica.raw is still, and holes only change allocation, not content.
+        if time.time() - self.last_zero_sweep > 86400:
+            self.last_zero_sweep = time.time()
+            threading.Thread(target=self.zero_sweep, daemon=True).start()
+
+    def zero_sweep(self):
+        zero = bytes(COPY_CHUNK)
+        freed = 0
+        try:
+            st = os.fstat(self.replica.fd)
+            for off in range(0, self.size, COPY_CHUNK):
+                if self.paused():
+                    break
+                n = min(COPY_CHUNK, self.size - off)
+                buf = os.pread(self.replica.fd, n, off)
+                if buf == zero[:n]:
+                    self.replica.punch(off, n)
+                    freed += n
+                time.sleep(0.02)        # ~200 MB/s ceiling; never hog the share
+            after = os.fstat(self.replica.fd)
+            log("zero sweep: %d MiB of holes punched, allocation %d -> %d MiB"
+                % (freed >> 20, (st.st_blocks * 512) >> 20, (after.st_blocks * 512) >> 20))
+        except Exception as e:
+            log("zero sweep failed: %s" % e)
 
     def recovery_active(self):
         return self.recovery_thread is not None and self.recovery_thread.is_alive()
