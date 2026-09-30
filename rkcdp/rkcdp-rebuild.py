@@ -25,7 +25,6 @@ import argparse
 import base64
 import json
 import os
-import re
 import subprocess
 import sys
 import time
@@ -220,33 +219,6 @@ def mark_standby(copy_path):
         sh("losetup -d %s" % loop, check=False)
 
 
-def _import_with_progress(host, user, vmid, host_copy, storage, pg):
-    """qm importdisk over ssh, parsing its progress lines as they arrive."""
-    cmd = ("ssh -o StrictHostKeyChecking=no -o BatchMode=yes -o ConnectTimeout=10 "
-           "%s@%s qm importdisk %s %s %s" % (user, host, vmid, host_copy, storage))
-    proc = subprocess.Popen(cmd, shell=True, stdout=subprocess.PIPE,
-                            stderr=subprocess.STDOUT, text=True, bufsize=1)
-    t0 = time.time(); last_t, last_done = t0, 0; tail = []
-    pat = re.compile(r"transferred\s+([\d.]+)\s*(\w+)\s+of\s+([\d.]+)\s*(\w+)\s*\(([\d.]+)%\)")
-    unit = {"B": 1, "KiB": 1 << 10, "MiB": 1 << 20, "GiB": 1 << 30, "TiB": 1 << 40}
-    for line in proc.stdout:
-        line = line.strip(); tail.append(line); tail = tail[-20:]
-        m = pat.search(line)
-        if not m:
-            continue
-        done = float(m.group(1)) * unit.get(m.group(2), 1)
-        total = float(m.group(3)) * unit.get(m.group(4), 1)
-        now = time.time()
-        mbps = round((done - last_done) / max(now - last_t, 0.1) / 1048576, 1)
-        last_t, last_done = now, done
-        eta = int((total - done) / (mbps * 1048576)) if mbps > 0 else None
-        pg.copy(int(done), int(total), mbps, eta)
-    proc.wait()
-    if proc.returncode != 0:
-        raise RuntimeError("qm importdisk failed rc=%s: %s" % (proc.returncode, " | ".join(tail[-5:])))
-    pg.copy(int(last_done) or 1, int(last_done) or 1, None, 0)
-
-
 def _copy_with_progress(src, dst, pg, poll=3.0):
     """cp the replica, reporting bytes as it goes. Total is the replica's
     ALLOCATED size (it is sparse), which is what cp --sparse=always writes."""
@@ -276,7 +248,6 @@ def _copy_with_progress(src, dst, pg, poll=3.0):
 
 
 def main():
-    copy_path = None
     ap = argparse.ArgumentParser()
     ap.add_argument("--node", required=True)
     ap.add_argument("--host", required=True)
@@ -371,34 +342,21 @@ def main():
         pg.step(5, "creating VM on %s (%d MB, %d cores, %s)" % (a.host, mem, cpus, "UEFI" if efi else "BIOS"))
         vmid_expr = str(a.vmid) if a.vmid else "$(for n in $(seq 9100 9199); do qm status $n >/dev/null 2>&1 || { echo $n; break; }; done)"
         bios = "--bios ovmf --efidisk0 %s:1,efitype=4m,pre-enrolled-keys=0" % a.storage if efi else ""
-        # 5a create the VM (fast)
         script = f"""set -e
 test -f {host_copy} || {{ echo "host cannot see {host_copy} (NFS not mounted?)" >&2; exit 2; }}
 V={vmid_expr}
 test -n "$V" || {{ echo "no free vmid" >&2; exit 3; }}
 qm create $V --name {a.node} --memory {mem} --cores {cpus} --cpu host --ostype l26 \\
   --scsihw virtio-scsi-single --net0 {net} --agent enabled=1 {bios}
-echo VMID=$V
-"""
-        out = ssh_script(a.host, a.user, script, timeout=600)
-        vmid = next((ln[5:] for ln in out.splitlines() if ln.startswith("VMID=")), "?")
-        pg.d["vmid"] = vmid
-
-        # 5b import the disk, streaming qm importdisk's own progress
-        # ("transferred 1.2 GiB of 41.0 GiB (2.93%)") into the same bar the
-        # copy step uses — the import is the long leg (41 GB into the host)
-        # and used to sit silent for 10-20 min, which read as stuck.
-        pg.step(5, "importing disk into VM %s on %s" % (vmid, a.host))
-        _import_with_progress(a.host, a.user, vmid, host_copy, a.storage, pg)
-
-        # 5c attach + start
-        script = f"""set -e
-V={vmid}
+qm importdisk $V {host_copy} {a.storage} >/dev/null
 DISK=$(qm config $V | grep -oE '^unused0: .+' | cut -d' ' -f2)
 qm set $V --scsi0 $DISK,discard=on,iothread=1 --boot order=scsi0 >/dev/null
 qm start $V
+echo VMID=$V
 """
-        ssh_script(a.host, a.user, script, timeout=600)
+        out = ssh_script(a.host, a.user, script, timeout=3600)
+        vmid = next((ln[5:] for ln in out.splitlines() if ln.startswith("VMID=")), "?")
+        pg.d["vmid"] = vmid
 
         # 6 wait for boot
         ips = node.get("ips") or []
@@ -417,13 +375,6 @@ qm start $V
         pg.done("%s rebuilt as VM %s on %s, booting as STANDBY (heal-standby runs on first boot)" % (a.node, vmid, a.host))
         return 0
     except Exception as e:
-        # a failed rebuild used to leave its 41 GB scratch copy on the share;
-        # two of those filled the lab share and hung the whole pair (29 Sep)
-        try:
-            if copy_path and os.path.exists(copy_path) and not a.keep_copy:
-                os.remove(copy_path)
-        except Exception:
-            pass
         pg.fail(e)
         sys.stderr.write("FAILED: %s\n" % e)
         return 1

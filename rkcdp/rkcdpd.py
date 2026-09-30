@@ -306,15 +306,6 @@ class Daemon:
             "gen": 1, "abi": dmcdp.ABI_VERSION, "size": self.size}
         write_json(self.manifest_path, self.manifest)
         self.seed_required = bool(conf.get("seed_required")) and "base_end_seq" not in self.manifest
-        # A manifest that says "seeded" but no replica.raw beside it means the
-        # replica was deleted (30 Sep: it was, to free the share, and the
-        # daemon quietly created an empty one and showed "Protected").
-        # Treat that as unseeded: state WAITING until rkcdp-seed runs again.
-        if not self.seed_required and not os.path.exists(os.path.join(self.root, "replica.raw")):
-            log("replica.raw is missing — replica was deleted; this node needs rkcdp-seed again")
-            for k in ("base_end_seq", "consistent"):
-                self.manifest.pop(k, None)
-            self.seed_required = True
         self.replica = Replica(os.path.join(self.root, "replica.raw"), self.size)
         self.boot_id = boot_id()
 
@@ -326,8 +317,6 @@ class Daemon:
         self.recovery_thread = None
         self.recovery_queue = []        # gap seqs waiting for a recovery run
         self.last_consistent = 0.0
-        self.recovery_done = 0
-        self.recovery_total = 0
         self.gap_seen = None
         self.last_seq = None
         # seq of the last consistent point survives restarts via the manifest,
@@ -349,9 +338,7 @@ class Daemon:
             self.deferred = []
         dev.seek(off)
         buf = dev.read(n)
-        if buf and skip_zero is not None and buf == skip_zero[:len(buf)]:
-            pass                                 # all-zero on the source: write nothing
-        elif buf:
+        if buf and not (skip_zero is not None and buf == skip_zero[:len(buf)]):
             self.replica.pwrite(buf, off)
         with self.lock:
             self.copying = None
@@ -402,22 +389,18 @@ class Daemon:
         self.recovery_thread.start()
 
     def recover(self, rec):
-        zero_chunk = bytes(COPY_CHUNK)   # 29 Sep: a recovery after --repair wrote 26 GB of zeros
         thr = Throttle(self.mbps)
         total = 0
-        self.recovery_total = sum(nsect * 512 for _, nsect in rec["extents"])
-        self.recovery_done = 0
         with open(self.dm_dev, "rb", buffering=0) as dev:
             for sector, nsect in rec["extents"]:
                 off, remaining = sector * 512, nsect * 512
                 while remaining and not stop:
-                    n = self.copy_chunk(dev, off, min(remaining, COPY_CHUNK), skip_zero=zero_chunk)
+                    n = self.copy_chunk(dev, off, min(remaining, COPY_CHUNK))
                     if not n:
                         break
                     off += n
                     remaining -= n
                     total += n
-                    self.recovery_done = total
                     thr.account(n)
         if stop:
             log("bitmap recovery interrupted; redone on restart")
@@ -534,10 +517,6 @@ class Daemon:
         write_json(self.manifest_path, self.manifest)
         self.last_consistent = time.time()
         log("consistent point at seq %s (froze %.2fs)" % (seq, held))
-        # Once a day, give back the zeros: a bitmap recovery used to write
-        # every dirty chunk even when it was all zero (tgt11's replica went
-        # 14 -> 40 GB on the share). Records are parked while this runs, so
-        # replica.raw is still, and holes only change allocation, not content.
 
     def recovery_active(self):
         return self.recovery_thread is not None and self.recovery_thread.is_alive()
@@ -575,16 +554,7 @@ class Daemon:
         for r, payload in dmcdp.iter_records(buf):
             if r.flags & dmcdp.F_GAP_BEFORE and r.seq != self.gap_seen:
                 self.gap_seen = r.seq
-                # ONE pending recovery at a time. While the ring stays full the
-                # driver flags a gap on every evicted record; queuing each one
-                # ran thousands of tiny recoveries back to back (30 Sep: both
-                # managers stuck "Catching up" for an hour, one 0-42 MiB
-                # recovery per record). The bitmap accumulates every lost
-                # chunk, so a single read-and-clear covers all gaps seen so far.
-                if self.recovery_queue:
-                    self.recovery_queue[-1] = r.seq
-                else:
-                    self.recovery_queue.append(r.seq)
+                self.recovery_queue.append(r.seq)
             if park:
                 parked += buf[off:off + r.rec_len]
             else:
@@ -666,19 +636,16 @@ class Daemon:
         else:
             state = "CDP"
         rec = load_json(self.recovery_path)
-        doc = {
+        write_json(self.status_path, {
             "node": self.conf["node"], "state": state, "time": time.time(), "boot_id": self.boot_id,
             "last_seq": self.last_seq, "last_time": self.last_time,
             "seq_next": st["seq_next"], "ring_used": st["ring_used"], "ring_size": st["ring_size"],
             "overflows": st["overflows"], "records": self.records, "bytes": self.bytes,
             "base_copy": dict(self.base_progress) if self.base_progress else None,
             "recovery_gap_seq": rec["gap_seq"] if rec else None,
-            "recovery_done": self.recovery_done if self.recovery_active() else None,
-            "recovery_total": self.recovery_total if self.recovery_active() else None,
             "consistent": self.manifest.get("consistent"),
             "pending_bytes": os.path.getsize(self.pending_path) if os.path.exists(self.pending_path) else 0,
-        }
-        write_json(self.status_path, doc)
+        })
 
     def node_json(self):
         macs = {}
@@ -696,12 +663,7 @@ class Daemon:
                 if line.startswith("MemTotal:"):
                     mem_kb = int(line.split()[1])
         return {"hostname": socket.gethostname(), "device": self.conf["device"], "disk_bytes": self.size,
-                # MemTotal is what the kernel keeps after reserving firmware/
-                # ACPI space, ~100-200 MB under the VM's configured RAM
-                # (4096 showed as 3911; a rebuild of that showed 3725). Round
-                # up to the next 256 MB so the rebuilt VM gets what the
-                # original was given.
-                "cpus": os.cpu_count(), "mem_mb": -(-(mem_kb // 1024) // 256) * 256, "macs": macs,
+                "cpus": os.cpu_count(), "mem_mb": mem_kb // 1024, "macs": macs,
                 "ips": run(["hostname", "-I"], check=False).stdout.split(),
                 "firmware": "efi" if os.path.exists("/sys/firmware/efi") else "bios", "time": time.time()}
 
@@ -766,18 +728,11 @@ class Daemon:
                 write_json(os.path.join(self.root, "node.json"), self.node_json())
                 last_node = now
 
-        # Stop must be quick. A recovery/base thread is interrupted (it is
-        # redone on restart) and there is NO final replica fsync: on a slow
-        # share that fsync made `systemctl stop` hang for minutes and even
-        # ignore SIGKILL (uninterruptible NFS I/O). Everything unapplied is
-        # parked on the share; the next consistent point fsyncs.
         for t in (self.base_thread, self.recovery_thread):
             if t is not None and t.is_alive():
-                t.join(5)
-        try:
-            self.write_status()
-        except Exception:
-            pass
+                t.join(30)
+        self.replica.fsync()
+        self.write_status()
         log("stopped")
 
 
