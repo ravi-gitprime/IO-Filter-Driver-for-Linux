@@ -306,6 +306,15 @@ class Daemon:
             "gen": 1, "abi": dmcdp.ABI_VERSION, "size": self.size}
         write_json(self.manifest_path, self.manifest)
         self.seed_required = bool(conf.get("seed_required")) and "base_end_seq" not in self.manifest
+        # A manifest that says "seeded" but no replica.raw beside it means the
+        # replica was deleted (30 Sep: it was, to free the share, and the
+        # daemon quietly created an empty one and showed "Protected").
+        # Treat that as unseeded: state WAITING until rkcdp-seed runs again.
+        if not self.seed_required and not os.path.exists(os.path.join(self.root, "replica.raw")):
+            log("replica.raw is missing — replica was deleted; this node needs rkcdp-seed again")
+            for k in ("base_end_seq", "consistent"):
+                self.manifest.pop(k, None)
+            self.seed_required = True
         self.replica = Replica(os.path.join(self.root, "replica.raw"), self.size)
         self.boot_id = boot_id()
 
@@ -318,6 +327,8 @@ class Daemon:
         self.recovery_queue = []        # gap seqs waiting for a recovery run
         self.last_consistent = 0.0
         self.last_zero_sweep = 0.0
+        self.recovery_done = 0
+        self.recovery_total = 0
         self.gap_seen = None
         self.last_seq = None
         # seq of the last consistent point survives restarts via the manifest,
@@ -396,6 +407,8 @@ class Daemon:
         zero_chunk = bytes(COPY_CHUNK)   # 29 Sep: a recovery after --repair wrote 26 GB of zeros
         thr = Throttle(self.mbps)
         total = 0
+        self.recovery_total = sum(nsect * 512 for _, nsect in rec["extents"])
+        self.recovery_done = 0
         with open(self.dm_dev, "rb", buffering=0) as dev:
             for sector, nsect in rec["extents"]:
                 off, remaining = sector * 512, nsect * 512
@@ -406,6 +419,7 @@ class Daemon:
                     off += n
                     remaining -= n
                     total += n
+                    self.recovery_done = total
                     thr.account(n)
         if stop:
             log("bitmap recovery interrupted; redone on restart")
@@ -675,6 +689,8 @@ class Daemon:
             "overflows": st["overflows"], "records": self.records, "bytes": self.bytes,
             "base_copy": dict(self.base_progress) if self.base_progress else None,
             "recovery_gap_seq": rec["gap_seq"] if rec else None,
+            "recovery_done": self.recovery_done if self.recovery_active() else None,
+            "recovery_total": self.recovery_total if self.recovery_active() else None,
             "consistent": self.manifest.get("consistent"),
             "pending_bytes": os.path.getsize(self.pending_path) if os.path.exists(self.pending_path) else 0,
         })
@@ -765,11 +781,18 @@ class Daemon:
                 write_json(os.path.join(self.root, "node.json"), self.node_json())
                 last_node = now
 
+        # Stop must be quick. A recovery/base thread is interrupted (it is
+        # redone on restart) and there is NO final replica fsync: on a slow
+        # share that fsync made `systemctl stop` hang for minutes and even
+        # ignore SIGKILL (uninterruptible NFS I/O). Everything unapplied is
+        # parked on the share; the next consistent point fsyncs.
         for t in (self.base_thread, self.recovery_thread):
             if t is not None and t.is_alive():
-                t.join(30)
-        self.replica.fsync()
-        self.write_status()
+                t.join(5)
+        try:
+            self.write_status()
+        except Exception:
+            pass
         log("stopped")
 
 

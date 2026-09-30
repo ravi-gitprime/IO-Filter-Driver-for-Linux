@@ -8,7 +8,8 @@ Type=simple
 ExecStart=/opt/rkcdp/rkcdpd
 Restart=always
 RestartSec=5
-TimeoutStopSec=90
+TimeoutStopSec=20
+KillMode=mixed
 
 [Install]
 WantedBy=multi-user.target

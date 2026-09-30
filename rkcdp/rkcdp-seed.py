@@ -226,6 +226,7 @@ def main():
         m["size"] = total
         write_json(mp, m)
         progress("drain", None, "waiting for rkcdpd to drain changes since boot")
+        last_log, last_pct = 0.0, None
         # rkcdpd must be running to drain; it was stopped by hand once and this
         # step read a stale status.json (state CDP from hours earlier) and
         # reported "protected" for a node nothing was protecting.
@@ -247,7 +248,11 @@ def main():
             if st and age > 300:
                 raise RuntimeError("rkcdpd stopped updating status (%d s ago)" % age)
             if state not in ("WAITING", "RECOVERING", "CDP", None):
-                progress("drain", None, "rkcdpd state %s" % state)
+                done, tot = st.get("recovery_done"), st.get("recovery_total")
+                pct = int(done * 100 / tot) if done is not None and tot else None
+                if time.time() - last_log >= 30 or pct != last_pct:
+                    progress("drain", pct, "rkcdpd state %s%s" % (state, " · %d%%" % pct if pct is not None else ""))
+                    last_log, last_pct = time.time(), pct
             time.sleep(2)
     except Exception as e:
         progress("failed", None, str(e))
