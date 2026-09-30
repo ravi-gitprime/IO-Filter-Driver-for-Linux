@@ -276,6 +276,11 @@ class Daemon:
         self.freeze_cap_sec = float(conf.get("freeze_cap_sec") or 30)
         self.manifest_path = os.path.join(self.root, "manifest.json")
         self.status_path = os.path.join(self.root, "status.json")
+        # Local copy on tmpfs: written first, never blocks. When the share is
+        # slow the share copy goes stale and the UI showed "up to date · 8 min
+        # ago" while the daemon was busy; the local file is always current.
+        os.makedirs("/run/rkcdp", exist_ok=True)
+        self.status_local = "/run/rkcdp/status.json"
         # pending.bin holds every record between consistent points. It MUST
         # live on the share, never on this node's disk: the root disk is under
         # dm-cdp, so a parked record written locally is itself captured as a
@@ -682,7 +687,7 @@ class Daemon:
         else:
             state = "CDP"
         rec = load_json(self.recovery_path)
-        write_json(self.status_path, {
+        doc = {
             "node": self.conf["node"], "state": state, "time": time.time(), "boot_id": self.boot_id,
             "last_seq": self.last_seq, "last_time": self.last_time,
             "seq_next": st["seq_next"], "ring_used": st["ring_used"], "ring_size": st["ring_size"],
@@ -693,7 +698,12 @@ class Daemon:
             "recovery_total": self.recovery_total if self.recovery_active() else None,
             "consistent": self.manifest.get("consistent"),
             "pending_bytes": os.path.getsize(self.pending_path) if os.path.exists(self.pending_path) else 0,
-        })
+        }
+        write_json(self.status_local, doc)
+        try:
+            write_json(self.status_path, doc)
+        except Exception:
+            pass                         # share slow/absent: local copy still current
 
     def node_json(self):
         macs = {}
