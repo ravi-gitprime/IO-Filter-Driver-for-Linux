@@ -1,5 +1,5 @@
 #!/bin/bash
-# --onefile-tempdir-spec: unpack onto tmpfs (/run), NOT the root disk. Every
+# --onefile-tempdir-spec: unpack onto /tmp (tmpfs in the image, exec allowed — /run is noexec), NOT the root disk. Every
 # run of a onefile binary extracts ~15 MB; on a manager whose root is under
 # dm-cdp that extraction is captured as writes — the timers (dbwatchdog,
 # fence, backup) alone generated ~8 MB/s of phantom I/O, kept the ring full
@@ -14,7 +14,7 @@ KO=${KO:-../dm-cdp.ko}
 mkdir -p dist
 for prog in rkcdpd rkcdp-rebuild rkcdp-seed rkcdp-compact; do
     echo "== $prog"
-    ionice -c3 nice -n19 python3 -m nuitka --onefile --onefile-tempdir-spec="/run/kvmdr-onefile/{PID}" --output-dir=dist --output-filename=$prog \
+    ionice -c3 nice -n19 python3 -m nuitka --onefile --onefile-tempdir-spec="/tmp/kvmdr-onefile/{PID}" --output-dir=dist --output-filename=$prog \
         --include-module=dmcdp --assume-yes-for-downloads --remove-output "$prog.py"
 done
 echo "== assets"
@@ -24,6 +24,6 @@ cp dist/rkcdpd dist/rkcdp-rebuild dist/rkcdp-seed assets/
 cp systemd/rkcdpd.service assets/
 cp initramfs/hook initramfs/local-top udev/99-rkcdp.rules assets/
 echo "== rkcdp-setup"
-ionice -c3 nice -n19 python3 -m nuitka --onefile --onefile-tempdir-spec="/run/kvmdr-onefile/{PID}" --output-dir=dist --output-filename=rkcdp-setup \
+ionice -c3 nice -n19 python3 -m nuitka --onefile --onefile-tempdir-spec="/tmp/kvmdr-onefile/{PID}" --output-dir=dist --output-filename=rkcdp-setup \
     --include-data-dir=assets=assets --assume-yes-for-downloads --remove-output rkcdp-setup.py
 ls -la dist/
