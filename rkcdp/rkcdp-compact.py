@@ -54,13 +54,24 @@ def main():
             time.sleep(1)
         else:
             log("rkcdpd did not pause"); return 3
-        log("sparse-copying %s on %s (%d MiB allocated)" % (remote, server, before))
-        r = subprocess.run(["ssh", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=no",
-                            "root@" + server,
-                            "set -e; cp --sparse=always %s %s.new && mv -f %s.new %s" % ((remote,) * 4)],
-                           capture_output=True, text=True)
-        if r.returncode != 0:
-            log("server copy failed: %s" % (r.stderr or "").strip()[:200]); return 4
+        total = os.stat(replica).st_size >> 20
+        log("sparse-copying %s on %s (%d MiB allocated, %d MiB file)" % (remote, server, before, total))
+        ssh = ["ssh", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=no", "root@" + server]
+        proc = subprocess.Popen(ssh + ["set -e; cp --sparse=always %s %s.new && mv -f %s.new %s" % ((remote,) * 4)],
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        # progress: the .new file's logical size grows as cp advances
+        t0 = time.time()
+        while proc.poll() is None:
+            time.sleep(5)
+            try:
+                done = os.stat(replica + ".new").st_size >> 20
+            except FileNotFoundError:
+                continue
+            rate = done / max(time.time() - t0, 1)
+            eta = int((total - done) / rate) if rate > 0 else 0
+            log("%5.1f%%  %d / %d MiB  %.0f MB/s  ~%d min left" % (done * 100 / max(total, 1), done, total, rate, eta // 60))
+        if proc.returncode != 0:
+            log("server copy failed: %s" % (proc.stderr.read() or "").strip()[:200]); return 4
     finally:
         os.unlink(lock)
     after = os.stat(replica).st_blocks * 512 >> 20
