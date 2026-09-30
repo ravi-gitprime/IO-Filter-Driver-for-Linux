@@ -605,7 +605,16 @@ class Daemon:
         for r, payload in dmcdp.iter_records(buf):
             if r.flags & dmcdp.F_GAP_BEFORE and r.seq != self.gap_seen:
                 self.gap_seen = r.seq
-                self.recovery_queue.append(r.seq)
+                # ONE pending recovery at a time. While the ring stays full the
+                # driver flags a gap on every evicted record; queuing each one
+                # ran thousands of tiny recoveries back to back (30 Sep: both
+                # managers stuck "Catching up" for an hour, one 0-42 MiB
+                # recovery per record). The bitmap accumulates every lost
+                # chunk, so a single read-and-clear covers all gaps seen so far.
+                if self.recovery_queue:
+                    self.recovery_queue[-1] = r.seq
+                else:
+                    self.recovery_queue.append(r.seq)
             if park:
                 parked += buf[off:off + r.rec_len]
             else:
