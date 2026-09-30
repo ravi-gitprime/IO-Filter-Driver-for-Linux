@@ -12,7 +12,7 @@ cd "$(dirname "$0")"
 KO=${KO:-../dm-cdp.ko}
 [ -f "$KO" ] || { echo "dm-cdp.ko not found at $KO (run make in the repo root)"; exit 1; }
 mkdir -p dist
-for prog in rkcdpd rkcdp-rebuild rkcdp-seed; do
+for prog in rkcdpd rkcdp-rebuild rkcdp-seed rkcdp-compact; do
     echo "== $prog"
     ionice -c3 nice -n19 python3 -m nuitka --onefile --onefile-tempdir-spec="/run/kvmdr-onefile/{PID}" --output-dir=dist --output-filename=$prog \
         --include-module=dmcdp --assume-yes-for-downloads --remove-output "$prog.py"
