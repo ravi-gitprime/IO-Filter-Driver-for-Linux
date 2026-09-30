@@ -230,6 +230,7 @@ def main():
         # 5. wait for CDP; no cap — a live daemon is progress, only a dead
         #    one (no status update for 5 min) or a failure state ends this
         st_path = os.path.join(nd, "status.json")
+        last_pct, last_log = None, 0.0
         while True:
             st = load_json(st_path, {}) or {}
             state = st.get("state")
@@ -240,7 +241,11 @@ def main():
             if st and age > 300:
                 raise RuntimeError("rkcdpd stopped updating status (%d s ago)" % age)
             if state not in ("WAITING", "RECOVERING", "CDP", None):
-                progress("drain", None, "rkcdpd state %s" % state)
+                done, tot = st.get("recovery_done"), st.get("recovery_total")
+                pct = int(done * 100 / tot) if done is not None and tot else None
+                if pct != last_pct or time.time() - last_log >= 30:
+                    progress("drain", pct, "rkcdpd state %s%s" % (state, " %d%%" % pct if pct is not None else ""))
+                    last_pct, last_log = pct, time.time()
             time.sleep(2)
     except Exception as e:
         progress("failed", None, str(e))

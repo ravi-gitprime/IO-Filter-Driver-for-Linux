@@ -55,6 +55,12 @@ class Progress:
                           "percent": int(done * 100 / total) if total else None}
         self.flush()
 
+    def pct(self, percent, note=""):
+        """Percent progress for steps without byte counts (fsck, import)."""
+        self.d["copy"] = {"done": None, "total": None, "mbps": None, "eta_sec": None,
+                          "percent": int(percent), "note": note}
+        self.flush()
+
     def step(self, n, msg):
         self.d["step"] = n
         self.d["msg"] = msg
@@ -105,7 +111,30 @@ def load_json(p):
         return json.load(f)
 
 
-def fsck_copy(copy_path, repair):
+def _e2fsck(args, pg=None):
+    """Run e2fsck, streaming its completion lines (-C 1: "pass cur max dev")
+    into the progress bar. Returns (rc, other_output_text)."""
+    if pg is None:
+        r = subprocess.run(["e2fsck"] + args, capture_output=True, text=True, timeout=3600)
+        return r.returncode, (r.stdout or "") + (r.stderr or "")
+    proc = subprocess.Popen(["e2fsck", "-C", "1"] + args, stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT, text=True, bufsize=1)
+    other, last = [], -1
+    for line in proc.stdout:
+        f = line.split()
+        if len(f) >= 3 and f[0].isdigit() and f[1].isdigit() and f[2].isdigit():
+            ps, cur, mx = int(f[0]), int(f[1]), int(f[2])
+            pct = ((ps - 1) + (cur / mx if mx else 0)) * 100 / 5
+            if int(pct) != last:
+                last = int(pct)
+                pg.pct(pct, "pass %d of 5" % ps)
+        else:
+            other.append(line)
+    proc.wait()
+    return proc.returncode, "".join(other)
+
+
+def fsck_copy(copy_path, repair, pg=None):
     """Check the root filesystem inside the copy before anything boots it.
 
     Found 18 Sep 2026: a rebuilt manager mounted, hit a bad block-bitmap
@@ -141,19 +170,19 @@ def fsck_copy(copy_path, repair):
         loop = (r.stdout or "").strip()
         if r.returncode != 0 or not loop:
             return True, "could not attach the copy (%s) — skipped" % (r.stderr or "").strip()[:60]
-        pre = subprocess.run(["e2fsck", "-fp", loop], capture_output=True, text=True, timeout=1800)
-        if pre.returncode in (0, 1):
-            return True, ("filesystem clean" if pre.returncode == 0
+        rc, text = _e2fsck(["-fp", loop], pg)
+        if rc in (0, 1):
+            return True, ("filesystem clean" if rc == 0
                           else "journal replayed / safe fixes applied, filesystem clean")
         if not repair:
-            lines = [l for l in ((pre.stdout or "") + (pre.stderr or "")).splitlines()
+            lines = [l for l in text.splitlines()
                      if l.strip() and "UNEXPECTED INCONSISTENCY" not in l][:3]
-            return False, "; ".join(lines)[:200] or "e2fsck -p rc=%s" % pre.returncode
-        fix = subprocess.run(["e2fsck", "-fy", loop], capture_output=True, text=True, timeout=3600)
-        again = subprocess.run(["e2fsck", "-fn", loop], capture_output=True, text=True, timeout=1800)
-        if again.returncode in (0, 1):
-            return True, "repaired (e2fsck -fy rc=%s)" % fix.returncode
-        return False, "still dirty after repair (rc=%s)" % again.returncode
+            return False, "; ".join(lines)[:200] or "e2fsck -p rc=%s" % rc
+        fix_rc, _ = _e2fsck(["-fy", loop], pg)
+        again_rc, _ = _e2fsck(["-fn", loop], pg)
+        if again_rc in (0, 1):
+            return True, "repaired (e2fsck -fy rc=%s)" % fix_rc
+        return False, "still dirty after repair (rc=%s)" % again_rc
     except Exception as e:
         return True, "check failed to run (%s) — skipped" % str(e)[:60]
     finally:
@@ -247,6 +276,31 @@ def _copy_with_progress(src, dst, pg, poll=3.0):
     pg.copy(total or last_done, total, None, 0)
 
 
+def _import_with_progress(cmd, pg):
+    """Run `qm importdisk` (cmd = full argv incl. ssh), parsing its
+    "transferred X of Y (N%)" lines into the progress bar."""
+    import re
+    pat = re.compile(r"transferred\s+([\d.]+)\s*(\w+)\s+of\s+([\d.]+)\s*(\w+)\s*\(([\d.]+)%\)")
+    unit = {"B": 1, "KiB": 1 << 10, "MiB": 1 << 20, "GiB": 1 << 30, "TiB": 1 << 40}
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
+    t0 = time.time(); last_t, last_done, tail = t0, 0.0, []
+    for line in proc.stdout:
+        tail = (tail + [line.strip()])[-20:]
+        m = pat.search(line)
+        if not m:
+            continue
+        done = float(m.group(1)) * unit.get(m.group(2), 1)
+        total = float(m.group(3)) * unit.get(m.group(4), 1)
+        now = time.time()
+        mbps = round((done - last_done) / max(now - last_t, 0.1) / 1048576, 1)
+        last_t, last_done = now, done
+        eta = int((total - done) / (mbps * 1048576)) if mbps > 0 else None
+        pg.copy(int(done), int(total), mbps, eta)
+    proc.wait()
+    if proc.returncode != 0:
+        raise RuntimeError("qm importdisk failed rc=%s: %s" % (proc.returncode, " | ".join(tail[-5:])))
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--node", required=True)
@@ -322,7 +376,7 @@ def main():
 
         # 4 check the copy — never hand a broken filesystem to a new VM
         pg.step(4, "checking the copy's filesystem")
-        ok, detail = fsck_copy(copy_path, a.repair)
+        ok, detail = fsck_copy(copy_path, a.repair, pg)
         if not ok:
             os.remove(copy_path)
             raise RuntimeError(
@@ -348,15 +402,24 @@ V={vmid_expr}
 test -n "$V" || {{ echo "no free vmid" >&2; exit 3; }}
 qm create $V --name {a.node} --memory {mem} --cores {cpus} --cpu host --ostype l26 \\
   --scsihw virtio-scsi-single --net0 {net} --agent enabled=1 {bios}
-qm importdisk $V {host_copy} {a.storage} >/dev/null
+echo VMID=$V
+"""
+        out = ssh_script(a.host, a.user, script, timeout=600)
+        vmid = next((ln[5:] for ln in out.splitlines() if ln.startswith("VMID=")), "?")
+        pg.d["vmid"] = vmid
+
+        pg.step(5, "importing disk into VM %s on %s" % (vmid, a.host))
+        _import_with_progress(["ssh", "-o", "StrictHostKeyChecking=no", "-o", "BatchMode=yes",
+                               "-o", "ConnectTimeout=10", "%s@%s" % (a.user, a.host),
+                               "qm", "importdisk", vmid, host_copy, a.storage], pg)
+
+        script = f"""set -e
+V={vmid}
 DISK=$(qm config $V | grep -oE '^unused0: .+' | cut -d' ' -f2)
 qm set $V --scsi0 $DISK,discard=on,iothread=1 --boot order=scsi0 >/dev/null
 qm start $V
-echo VMID=$V
 """
-        out = ssh_script(a.host, a.user, script, timeout=3600)
-        vmid = next((ln[5:] for ln in out.splitlines() if ln.startswith("VMID=")), "?")
-        pg.d["vmid"] = vmid
+        ssh_script(a.host, a.user, script, timeout=600)
 
         # 6 wait for boot
         ips = node.get("ips") or []

@@ -317,6 +317,8 @@ class Daemon:
         self.recovery_thread = None
         self.recovery_queue = []        # gap seqs waiting for a recovery run
         self.last_consistent = 0.0
+        self.recovery_done = 0
+        self.recovery_total = 0
         self.gap_seen = None
         self.last_seq = None
         # seq of the last consistent point survives restarts via the manifest,
@@ -391,6 +393,8 @@ class Daemon:
     def recover(self, rec):
         thr = Throttle(self.mbps)
         total = 0
+        self.recovery_total = sum(nsect * 512 for _, nsect in rec["extents"])
+        self.recovery_done = 0
         with open(self.dm_dev, "rb", buffering=0) as dev:
             for sector, nsect in rec["extents"]:
                 off, remaining = sector * 512, nsect * 512
@@ -401,6 +405,7 @@ class Daemon:
                     off += n
                     remaining -= n
                     total += n
+                    self.recovery_done = total
                     thr.account(n)
         if stop:
             log("bitmap recovery interrupted; redone on restart")
@@ -643,6 +648,8 @@ class Daemon:
             "overflows": st["overflows"], "records": self.records, "bytes": self.bytes,
             "base_copy": dict(self.base_progress) if self.base_progress else None,
             "recovery_gap_seq": rec["gap_seq"] if rec else None,
+            "recovery_done": self.recovery_done if self.recovery_active() else None,
+            "recovery_total": self.recovery_total if self.recovery_active() else None,
             "consistent": self.manifest.get("consistent"),
             "pending_bytes": os.path.getsize(self.pending_path) if os.path.exists(self.pending_path) else 0,
         })
