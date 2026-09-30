@@ -334,6 +334,7 @@ class Daemon:
         self.last_zero_sweep = 0.0
         self.recovery_done = 0
         self.recovery_total = 0
+        self.recovery_written = 0
         self.gap_seen = None
         self.last_seq = None
         # seq of the last consistent point survives restarts via the manifest,
@@ -355,10 +356,17 @@ class Daemon:
             self.deferred = []
         dev.seek(off)
         buf = dev.read(n)
-        if buf and skip_zero is not None and buf == skip_zero[:len(buf)]:
-            pass                                 # all-zero on the source: write nothing
-        elif buf:
-            self.replica.pwrite(buf, off)
+        if buf:
+            # Write only what differs. A bitmap recovery marks far more chunks
+            # dirty than actually changed (after a rebuild or a long stop it
+            # is close to the whole disk), and blind rewriting made the
+            # replica grow to the full disk size three times on 30 Sep 2026
+            # — zeros and all. Compare with what the replica already holds:
+            # equal -> nothing; all-zero on a hole -> nothing; else write.
+            have = os.pread(self.replica.fd, len(buf), off)
+            if have != buf:
+                self.replica.pwrite(buf, off)
+                self.recovery_written += len(buf)
         with self.lock:
             self.copying = None
             late, self.deferred = self.deferred, []
@@ -430,7 +438,9 @@ class Daemon:
             return
         self.replica.fsync()
         os.unlink(self.recovery_path)
-        log("bitmap recovery: %d MiB re-read (gap at seq %s)" % (total >> 20, rec["gap_seq"]))
+        log("bitmap recovery: %d MiB re-read, %d MiB actually differed (gap at seq %s)"
+            % (total >> 20, self.recovery_written >> 20, rec["gap_seq"]))
+        self.recovery_written = 0
 
     # ------------------------------------------------------- consistent point
     def mark_consistent(self):
