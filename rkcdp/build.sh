@@ -17,14 +17,14 @@ KO=${KO:-../dm-cdp.ko}
 VER=$(git rev-list --count HEAD 2>/dev/null || echo 0)
 NUITKA="ionice -c3 nice -n19 python3 -m nuitka --onefile --company-name=kvmdr --product-version=$VER --onefile-tempdir-spec=/var/cache/kvmdr-onefile/{PRODUCT}-{VERSION} --assume-yes-for-downloads --remove-output --output-dir=dist"
 mkdir -p dist
-for prog in rkcdpd rkcdp-rebuild rkcdp-seed rkcdp-compact; do
+for prog in rkcdpd rkcdp-rebuild rkcdp-seed; do
     echo "== $prog"
     $NUITKA --product-name=$prog --output-filename=$prog --include-module=dmcdp "$prog.py"
 done
 echo "== assets"
 rm -rf assets && mkdir -p assets
 cp "$KO" assets/dm-cdp.ko
-cp dist/rkcdpd dist/rkcdp-rebuild dist/rkcdp-seed dist/rkcdp-compact assets/
+cp dist/rkcdpd dist/rkcdp-rebuild dist/rkcdp-seed assets/
 cp systemd/rkcdpd.service assets/
 cp initramfs/hook initramfs/local-top udev/99-rkcdp.rules assets/
 echo "== rkcdp-setup"

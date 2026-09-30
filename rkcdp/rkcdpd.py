@@ -331,7 +331,6 @@ class Daemon:
         self.recovery_thread = None
         self.recovery_queue = []        # gap seqs waiting for a recovery run
         self.last_consistent = 0.0
-        self.last_zero_sweep = 0.0
         self.recovery_done = 0
         self.recovery_total = 0
         self.recovery_written = 0
@@ -554,34 +553,6 @@ class Daemon:
         # every dirty chunk even when it was all zero (tgt11's replica went
         # 14 -> 40 GB on the share). Records are parked while this runs, so
         # replica.raw is still, and holes only change allocation, not content.
-        # Zero sweep DISABLED: over NFS, FALLOC_FL_PUNCH_HOLE on the client
-        # did not free the server's blocks — on tgt11 it took the replica from
-        # 27 GB to 42 GB (30 Sep 2026). Run `fallocate -d` on the server
-        # itself instead. Re-enable only for a share where punch is proven
-        # to free space (check st_blocks before/after on a test file).
-        if False and time.time() - self.last_zero_sweep > 86400:
-            self.last_zero_sweep = time.time()
-            threading.Thread(target=self.zero_sweep, daemon=True).start()
-
-    def zero_sweep(self):
-        zero = bytes(COPY_CHUNK)
-        freed = 0
-        try:
-            st = os.fstat(self.replica.fd)
-            for off in range(0, self.size, COPY_CHUNK):
-                if self.paused():
-                    break
-                n = min(COPY_CHUNK, self.size - off)
-                buf = os.pread(self.replica.fd, n, off)
-                if buf == zero[:n]:
-                    self.replica.punch(off, n)
-                    freed += n
-                time.sleep(0.02)        # ~200 MB/s ceiling; never hog the share
-            after = os.fstat(self.replica.fd)
-            log("zero sweep: %d MiB of holes punched, allocation %d -> %d MiB"
-                % (freed >> 20, (st.st_blocks * 512) >> 20, (after.st_blocks * 512) >> 20))
-        except Exception as e:
-            log("zero sweep failed: %s" % e)
 
     def recovery_active(self):
         return self.recovery_thread is not None and self.recovery_thread.is_alive()
