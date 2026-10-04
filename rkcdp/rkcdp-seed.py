@@ -242,7 +242,7 @@ def main():
             age = time.time() - float(st.get("time") or 0)
             if st and age > 300:
                 raise RuntimeError("rkcdpd stopped updating status (%d s ago)" % age)
-            if state not in ("WAITING", "RECOVERING", "CDP", None):
+            if state not in ("WAITING", "CDP", None):   # RECOVERING is the drain itself
                 done, tot = st.get("recovery_done"), st.get("recovery_total")
                 pct = int(done * 100 / tot) if done is not None and tot else None
                 if pct != last_pct or time.time() - last_log >= 30:
