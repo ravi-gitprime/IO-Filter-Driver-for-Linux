@@ -4,7 +4,7 @@
 rkcdp-seed - seed this node's replica from its own VM disk, copied by the host.
 
 Runs on the manager itself (pairing stage seed_mgr_replica, or by hand):
-  1. find which Proxmox host runs this VM (match our MAC across
+  1. find which Proxmox host runs this VM (match our SMBIOS uuid across
      /opt/kvmdr/hypervisors.json hosts) and the VM's disk
   2. on that host: chunked dd of the disk -> <journal>/<node>/replica.raw
      (64 MiB chunks, sparse, in place; the VM keeps running). Resumable:
@@ -58,38 +58,40 @@ def load_json(path, default=None):
         return default
 
 
-def my_macs():
-    macs = set()
-    for n in os.listdir("/sys/class/net"):
-        if n == "lo":
-            continue
-        try:
-            with open("/sys/class/net/%s/address" % n) as f:
-                macs.add(f.read().strip().lower())
-        except OSError:
-            pass
-    return macs
-
-
 def boot_id():
     with open("/proc/sys/kernel/random/boot_id") as f:
         return f.read().strip()
 
 
-def find_vm(hosts, macs):
-    """Return (host_ip, vmid) of the VM whose config carries one of our MACs."""
-    pat = "|".join(re.escape(m) for m in macs)
+def my_uuid():
+    """This VM's SMBIOS UUID: Proxmox sets it per VM (smbios1: uuid=...), so it
+    is unique even when a rebuilt VM reuses the old VM's MAC."""
+    try:
+        with open("/sys/class/dmi/id/product_uuid") as f:
+            return f.read().strip().lower()
+    except OSError:
+        return ""
+
+
+def find_vm(hosts, uuid):
+    """Return (host_ip, vmid) of the one VM whose smbios1 uuid is ours.
+    Matching by MAC picked a stale VM on 4 Oct 2026 (old VM 100 and rebuilt
+    VM 9100 shared tgt11's MAC), so the seed copied the wrong disk."""
+    if not re.fullmatch(r"[0-9a-f-]{36}", uuid or ""):
+        raise RuntimeError("cannot read a valid /sys/class/dmi/id/product_uuid: %r" % uuid)
     # judge by output only: grep's exit code is 1 whenever a file does not match
-    script = "grep -liE '%s' /etc/pve/qemu-server/*.conf 2>/dev/null; true" % pat
+    script = "grep -liE '^smbios1:.*uuid=%s' /etc/pve/qemu-server/*.conf 2>/dev/null; true" % uuid
+    found = []
     for h in hosts:
         ip = h.get("ip") or h.get("hostname")
         if not ip:
             continue
         r = ssh(ip, script, timeout=30)
-        m = re.search(r"/(\d+)\.conf", r.stdout or "")
-        if m:
-            return ip, int(m.group(1))
-    return None, None
+        for m in re.finditer(r"/(\d+)\.conf", r.stdout or ""):
+            found.append((ip, int(m.group(1))))
+    if len(found) > 1:
+        raise RuntimeError("SMBIOS uuid %s matches more than one VM: %s" % (uuid, found))
+    return found[0] if found else (None, None)
 
 
 def disk_size(host, path):
@@ -154,9 +156,9 @@ def main():
             hosts = load_json(HOSTS_FILE, []) or []
             if a.host:
                 hosts = [{"ip": a.host}]
-            host, vmid = find_vm(hosts, my_macs())
+            host, vmid = find_vm(hosts, my_uuid())
         if not host or not vmid:
-            raise RuntimeError("could not find a VM with this node's MAC on any host in %s" % HOSTS_FILE)
+            raise RuntimeError("could not find a VM with this node's SMBIOS uuid on any host in %s" % HOSTS_FILE)
         vol, disk = vm_disk(host, vmid)
         total = disk_size(host, disk)
         r = ssh(host, "test -d %s && echo ok" % journal)
