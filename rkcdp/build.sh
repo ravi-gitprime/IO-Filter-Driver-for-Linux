@@ -22,5 +22,5 @@ cp systemd/rkcdpd.service assets/
 cp initramfs/hook initramfs/local-top udev/99-rkcdp.rules assets/
 echo "== rkcdp-setup"
 ionice -c3 nice -n19 python3 -m nuitka --onefile --output-dir=dist --output-filename=rkcdp-setup \
-    --include-data-dir=assets=assets --assume-yes-for-downloads --remove-output rkcdp-setup.py
+    --include-raw-dir=assets=assets --assume-yes-for-downloads --remove-output rkcdp-setup.py
 ls -la dist/
