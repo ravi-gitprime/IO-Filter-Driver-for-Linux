@@ -27,14 +27,15 @@ JOURNAL_DEFAULT = "/replication/_kvmdr/rkcdp"
 FILES = [
     # (asset name,                 destination,                                            mode)
     ("dm-cdp.ko",                  f"/lib/modules/{KVER}/extra/dm-cdp.ko",                 0o644),
-    ("rkcdpd",                     "/opt/rkcdp/rkcdpd",                                     0o755),
-    ("rkcdp-rebuild",              "/opt/rkcdp/rkcdp-rebuild",                              0o755),
-    ("rkcdp-seed",                 "/opt/rkcdp/rkcdp-seed",                                 0o755),
     ("rkcdpd.service",             "/etc/systemd/system/rkcdpd.service",                    0o644),
     ("hook",                       "/etc/initramfs-tools/hooks/rkcdp",                      0o755),
     ("local-top",                  "/etc/initramfs-tools/scripts/local-top/rkcdp",          0o755),
     ("99-rkcdp.rules",             "/etc/udev/rules.d/99-rkcdp.rules",                      0o644),
 ]
+# Nuitka standalone programs: assets/<p>.dist -> /opt/rkcdp/<p>.dist,
+# /opt/rkcdp/<p> is a symlink to <p>.dist/<p> (callers keep using /opt/rkcdp/<p>).
+PROGS = ["rkcdpd", "rkcdp-rebuild", "rkcdp-seed"]
+OPT = "/opt/rkcdp"
 CONF_DIR = "/etc/rkcdp"
 CONF = f"{CONF_DIR}/rkcdp.conf"
 
@@ -57,6 +58,28 @@ def install_file(asset, dst, mode):
     os.replace(tmp, dst)          # atomic; safe over a running binary
 
 
+def install_prog(prog):
+    src = os.path.join(ASSETS, f"{prog}.dist")
+    if not os.path.isdir(src):
+        raise SystemExit(f"rkcdp-setup: embedded asset missing: {prog}.dist")
+    os.makedirs(OPT, exist_ok=True)
+    dst = f"{OPT}/{prog}.dist"
+    new, old = dst + ".new", dst + ".old"
+    for d in (new, old):
+        shutil.rmtree(d, ignore_errors=True)
+    shutil.copytree(src, new, symlinks=True)
+    os.chmod(f"{new}/{prog}", 0o755)
+    if os.path.isdir(dst):
+        os.rename(dst, old)       # a running daemon keeps its open files
+    os.rename(new, dst)
+    shutil.rmtree(old, ignore_errors=True)
+    link, tmp = f"{OPT}/{prog}", f"{OPT}/{prog}.lnk"
+    if os.path.lexists(tmp):
+        os.remove(tmp)
+    os.symlink(f"{prog}.dist/{prog}", tmp)
+    os.replace(tmp, link)         # atomic; replaces an old onefile binary too
+
+
 def root_disk():
     src = sh("findmnt -n -o SOURCE /").stdout.strip()
     name = os.path.basename(os.path.realpath(src))
@@ -71,6 +94,8 @@ def do_install(journal):
 
     for asset, dst, mode in FILES:
         install_file(asset, dst, mode)
+    for prog in PROGS:
+        install_prog(prog)
     # leftovers from earlier builds
     for p in ("/etc/systemd/system/rkcdp-applier.service", "/opt/rkcdp/rkcdp-applier",
               "/etc/systemd/system/rkcdp-firstboot.service", "/opt/rkcdp/rkcdp-firstboot.sh"):
@@ -142,6 +167,10 @@ def do_remove():
             continue
         if os.path.exists(dst):
             os.remove(dst)
+    for prog in PROGS:
+        if os.path.lexists(f"{OPT}/{prog}"):
+            os.remove(f"{OPT}/{prog}")
+        shutil.rmtree(f"{OPT}/{prog}.dist", ignore_errors=True)
     shutil.rmtree("/etc/systemd/system/rkcdpd.service.d", ignore_errors=True)
     for p in ("/etc/udev/rules.d/99-rkcdp.rules", f"{CONF_DIR}/initramfs.conf"):
         if os.path.exists(p):
