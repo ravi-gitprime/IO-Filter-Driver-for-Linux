@@ -22,6 +22,9 @@ def run(seed, seg_bytes=64 << 10, n=3000):
         seq += 1; t += 0.01
         if rnd.random() < 0.03:
             w.checkpoint(seq, t); snaps[seq] = bytes(disk)
+        elif rnd.random() < 0.05:
+            ln = rnd.randint(1, 1 << 20); off = rnd.randrange(0, SIZE - ln)
+            w.zero(seq, t, off, ln); disk[off:off + ln] = bytes(ln)
         else:
             ln = rnd.choice([512, 4096, 65536, rnd.randint(1, 200000)])
             off = rnd.randrange(0, SIZE - ln)
@@ -93,6 +96,8 @@ def test_torn_tail():
     for r in J.iter_records(tmp, with_data=True):   # every write, incl. after the last point
         if r[0] == J.W:
             disk[r[3]:r[3] + r[4]] = r[7]
+        elif r[0] == J.Z:
+            disk[r[3]:r[3] + r[4]] = bytes(r[4])
     w.write(seq + 1, 9e9, 4096, b"x" * 8192); disk[4096:12288] = b"x" * 8192
     w.checkpoint(seq + 2, 9e9 + 1); snaps[seq + 2] = bytes(disk)
     w.close()

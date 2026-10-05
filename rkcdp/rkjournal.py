@@ -10,6 +10,7 @@ Record = 40-byte header + data:
   magic "RKJ1" | type u8 | pad 3 | seq u64 | time f64 | offset u64 | length u32 | crc32 u32
   type W (1): a write of `length` bytes at `offset`; crc covers the data.
   type C (2): a checkpoint - the filesystem was frozen at `time`; recoverable.
+  type Z (3): `length` bytes at `offset` became zero (discard / write-zeroes); no data.
 
 Point T (a checkpoint seq) = base.raw + every W with folded_seq < seq <= T,
 applied in seq order. Nothing is ever rewritten: fold applies old records into
@@ -25,7 +26,7 @@ import zlib
 
 MAGIC = b"RKJ1"
 HDR = struct.Struct("<4sB3xQdQII")
-W, C = 1, 2
+W, C, Z = 1, 2, 3
 SEG_BYTES = 256 << 20
 BLOCK = 4 << 20
 
@@ -95,7 +96,7 @@ class Writer:
         good = 0
         for r in iter_records(self.node_dir):
             if r[5] == segs[-1]:
-                good = r[6] + r[4]          # data_pos + length
+                good = r[6] + (r[4] if r[0] == W else 0)   # data_pos + payload
         if os.path.getsize(segs[-1]) > good:
             os.truncate(segs[-1], good)
 
@@ -108,18 +109,22 @@ class Writer:
         self.size = os.fstat(self.fd).st_size
         _fsync_dir(seg_dir(self.node_dir))
 
-    def _append(self, rtype, seq, t, off, data):
+    def _append(self, rtype, seq, t, off, data, length=None):
         if seq <= self.last_seq:
             raise JournalError("seq %d not after %d" % (seq, self.last_seq))
         if self.fd is None or self.size >= self.seg_bytes:
             self._open(seq)
-        hdr = HDR.pack(MAGIC, rtype, seq, t, off, len(data), zlib.crc32(data))
+        ln = len(data) if length is None else length
+        hdr = HDR.pack(MAGIC, rtype, seq, t, off, ln, zlib.crc32(data))
         os.write(self.fd, hdr + data)
         self.size += HDR.size + len(data)
         self.last_seq = seq
 
     def write(self, seq, t, offset, data):
         self._append(W, seq, t, offset, bytes(data))
+
+    def zero(self, seq, t, offset, length):
+        self._append(Z, seq, t, offset, b"", length)
 
     def checkpoint(self, seq, t):
         """Call while the filesystem is frozen and every write before it is appended."""
@@ -155,11 +160,12 @@ def iter_records(node_dir, with_data=False):
                     bad = "short header"
                 else:
                     magic, rtype, seq, t, off, ln, crc = HDR.unpack(hdr)
-                    if magic != MAGIC or rtype not in (W, C):
+                    if magic != MAGIC or rtype not in (W, C, Z):
                         bad = "bad header"
                     else:
-                        data = f.read(ln)
-                        if len(data) < ln:
+                        dlen = ln if rtype == W else 0
+                        data = f.read(dlen)
+                        if len(data) < dlen:
                             bad = "short data"
                         elif zlib.crc32(data) != crc:
                             bad = "crc mismatch"
@@ -169,7 +175,7 @@ def iter_records(node_dir, with_data=False):
                     raise JournalError("%s at %s+%d" % (bad, p, pos))
                 rec = (rtype, seq, t, off, ln, p, pos + HDR.size)
                 yield rec + (data,) if with_data else rec
-                pos += HDR.size + ln
+                pos += HDR.size + dlen
 
 
 def last_seq(node_dir):
@@ -235,26 +241,31 @@ class ExtentMap:
 class PointView:
     """Read-only view of the disk at checkpoint `seq` (None = latest checkpoint)."""
 
-    def __init__(self, node_dir, seq=None):
+    def __init__(self, node_dir, seq=None, tail=False):
+        """tail=True: every journaled write, checkpoint or not (rkcdpd's own
+        resync compare; never offered as a recovery point)."""
         self.node_dir = node_dir
         meta = read_meta(node_dir)
-        pts = checkpoints(node_dir)
-        if not pts:
-            raise JournalError("no recoverable point")
-        if seq is None:
-            seq = pts[-1][0]
-        if seq not in {p[0] for p in pts}:
-            raise JournalError("seq %d is not a checkpoint" % seq)
+        if tail:
+            seq, self.time = float("inf"), None
+        else:
+            pts = checkpoints(node_dir)
+            if not pts:
+                raise JournalError("no recoverable point")
+            if seq is None:
+                seq = pts[-1][0]
+            if seq not in {p[0] for p in pts}:
+                raise JournalError("seq %d is not a checkpoint" % seq)
+            self.time = dict(pts)[seq]
         self.seq = seq
-        self.time = dict(pts)[seq]
         self.base = os.open(os.path.join(node_dir, "base.raw"), os.O_RDONLY)
         self.size = os.fstat(self.base).st_size
         self.map = ExtentMap()
         for rtype, rseq, _t, off, ln, path, pos in iter_records(node_dir):
             if rseq > seq:
                 break
-            if rtype == W and rseq > meta["folded_seq"] and ln:
-                self.map.insert(off, off + ln, path, pos)
+            if rtype in (W, Z) and rseq > meta["folded_seq"] and ln:
+                self.map.insert(off, off + ln, path if rtype == W else None, pos)
         self._fds = {}
 
     def _fd(self, path):
@@ -268,7 +279,8 @@ class PointView:
         out = bytearray(os.pread(self.base, ln, off).ljust(ln, b"\0"))
         for s, e, p, q in self.map.covering(off, ln):
             a, b = max(s, off), min(e, off + ln)
-            out[a - off:b - off] = os.pread(self._fd(p), b - a, q + (a - s))
+            out[a - off:b - off] = (bytes(b - a) if p is None
+                                    else os.pread(self._fd(p), b - a, q + (a - s)))
         return bytes(out)
 
     def export(self, target, progress=None, target_zeroed=True):
@@ -316,8 +328,16 @@ def fold(node_dir, upto_seq, progress=None):
         for rtype, seq, _t, off, _ln, _p, _pos, data in iter_records(node_dir, with_data=True):
             if seq > upto_seq:
                 break
-            if rtype == W and seq > meta["folded_seq"]:
+            if seq <= meta["folded_seq"]:
+                continue
+            if rtype == W:
                 os.pwrite(base, data, off)
+            elif rtype == Z:
+                done = 0
+                while done < _ln:
+                    n = min(BLOCK, _ln - done)
+                    os.pwrite(base, bytes(n), off + done)
+                    done += n
                 if progress:
                     progress(seq, upto_seq)
         os.fsync(base)

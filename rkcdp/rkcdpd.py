@@ -1,39 +1,37 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0
 """
-rkcdpd - keep this node's replica.raw on NFS identical to its disk.
+rkcdpd - journal every write of this node's disk for any-point recovery.
 
-  dm-cdp ring  --->  pwrite into <journal>/<node>/replica.raw
+  dm-cdp ring  --->  <journal>/<node>/journal/seg-*.jnl   (rkjournal format)
+                     <journal>/<node>/base.raw            (oldest point)
 
-The replica is only read after this node is dead, so the node itself keeps
-it current; nothing sits in between.
-
-Flow:
-  1. adopt the dm-cdp mapping the initramfs made (or create one for
-     conf["device"] on a non-root disk), open /dev/cdpN
-  2. create replica.raw (sparse, full size) if missing
-  3. apply loop: every record from the ring -> pwrite into replica.raw,
-     fsync once per cycle_sec, status.json every second
-  4. base copy (once, throttled, own thread): disk -> replica.raw. Writes
-     during the copy are applied concurrently; re-applying is idempotent,
-     so base + live writes = the disk. manifest.base_end_seq marks completion.
-  5. overflow (GAP_BEFORE): bitmap recovery thread re-reads dirty chunks
-     into the replica. A copy thread flags the 4 MB chunk it is on; records
-     for that chunk are deferred until it lands, everything else applies
-     immediately. No ordering race, nothing parked, no lock held during I/O. Recovery never runs
-     concurrently with the base copy.
-  6. <node>/.rebuild.lock present -> records are parked in pending.bin until
-     it is gone (the only time anything is parked).
+One loop, one thread, so ordering is never a question:
+  * every ring record is appended to the journal in kernel order
+  * a ring overflow (GAP_BEFORE) or the seed drain queues bitmap extents;
+    the SAME loop re-reads them a chunk at a time and appends the content.
+    A chunk read after record k already contains every write <= k (records
+    are delivered only after the device acked them, in submission order);
+    any later record for it is appended after it, so newest always wins.
+  * every checkpoint_sec: fsfreeze /, S = seq_next, read the ring into
+    memory until every record < S has arrived, thaw, then append those
+    records, the checkpoint, and the rest. The checkpoint is exactly the
+    frozen instant. Nothing touches the share while / is frozen.
+  * after a reboot the node's last writes before shutdown were never
+    journaled, so the disk is compared chunk by chunk with the journal and
+    differences appended (resync) before the next checkpoint.
+  * status.json is written by the loop itself: if the loop stalls, the
+    heartbeat stops.
 
 Config /etc/rkcdp/rkcdp.conf (JSON):
   device          omit = initramfs-wrapped root disk; or "/dev/sdb"
   dm_name         "rkcdp"
   journal         "/replication/_kvmdr/rkcdp"
   node            hostname
-  cycle_sec       1.0      fsync + status interval
-  base_copy_mbps  15       throttle for base copy and bitmap recovery
-  consistent_sec  3600     how often to take a consistent point (0 = never)
-  freeze_cap_sec  30       longest the filesystem may stay frozen for one
+  base_copy_mbps  15     throttle for recovery / resync reads
+  checkpoint_sec  5      how often to take a recoverable point
+  window_sec      86400  oldest point kept; older is folded into base.raw
+  freeze_cap_sec  2      longest / may stay frozen for one checkpoint
 """
 import fcntl
 import json
@@ -48,12 +46,11 @@ import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import dmcdp  # noqa: E402
+import rkjournal as J  # noqa: E402
 
 CONF = "/etc/rkcdp/rkcdp.conf"
 READ_SZ = 16 << 20
-COPY_CHUNK = 4 << 20
-FALLOC_FL_KEEP_SIZE = 0x01
-FALLOC_FL_PUNCH_HOLE = 0x02
+CHUNK = 4 << 20
 
 stop = False
 
@@ -74,7 +71,8 @@ def run(cmd, check=True):
 
 def load_conf():
     conf = {"device": None, "dm_name": "rkcdp", "journal": "/replication/_kvmdr/rkcdp",
-            "node": socket.gethostname(), "cycle_sec": 1.0, "base_copy_mbps": 15}
+            "node": socket.gethostname(), "base_copy_mbps": 15,
+            "checkpoint_sec": 5, "window_sec": 86400, "freeze_cap_sec": 2}
     if os.path.exists(CONF):
         with open(CONF) as f:
             conf.update(json.load(f))
@@ -164,589 +162,420 @@ class Throttle:
 SEED_CHUNK = 65536
 
 
-def data_regions(fd, size):
-    """Yield (off, len) of the non-hole regions of a sparse file (SEEK_DATA/SEEK_HOLE)."""
-    off = 0
-    while off < size:
-        try:
-            d = os.lseek(fd, off, os.SEEK_DATA)
-        except OSError:
-            return
-        if d >= size:
-            return
-        h = os.lseek(fd, d, os.SEEK_HOLE)
-        yield d, h - d
-        off = h
 
+# ====================================================================== device
+class Device:
+    """The real node: dm-cdp ring + bitmap, the wrapped disk, fsfreeze of /.
+    Tests substitute a simulated device with the same methods."""
 
-class SeedLayer:
-    """seed.raw: sparse image the size of the disk holding, for every chunk that
-    has changed since the seed point, what that chunk contained AT the seed
-    point. Written at most once per chunk (copy-on-first-write); read only by
-    a seed rebuild. Present only if rkcdp-seed created the file."""
-
-    def __init__(self, path, size):
-        self.path = path
-        self.size = size
-        self.fd = os.open(path, os.O_RDWR)
-        self.nchunks = (size + SEED_CHUNK - 1) // SEED_CHUNK
-        self.saved = bytearray((self.nchunks + 7) // 8)
-        n = 0
-        for off, length in data_regions(self.fd, size):
-            for c in range(off // SEED_CHUNK, (off + length + SEED_CHUNK - 1) // SEED_CHUNK):
-                self.saved[c >> 3] |= 1 << (c & 7)
-                n += 1
-        log("seed layer: %s, %d chunks already saved" % (path, n))
-
-    def is_saved(self, c):
-        return self.saved[c >> 3] & (1 << (c & 7))
-
-    def preserve(self, replica_fd, off, length):
-        """Before [off, off+length) of the replica is overwritten: save the
-        chunks in that range that have not been saved yet."""
-        c0, c1 = off // SEED_CHUNK, (off + length + SEED_CHUNK - 1) // SEED_CHUNK
-        for c in range(c0, min(c1, self.nchunks)):
-            if self.is_saved(c):
-                continue
-            o = c * SEED_CHUNK
-            old = os.pread(replica_fd, min(SEED_CHUNK, self.size - o), o)
-            if any(old):                       # a zero chunk is a hole either way
-                os.pwrite(self.fd, old, o)
-            self.saved[c >> 3] |= 1 << (c & 7)
-
-    def fsync(self):
-        os.fsync(self.fd)
-
-
-class Replica:
-    """replica.raw on NFS, with punch-hole and zero-fill fallback, plus the
-    optional copy-on-first-write seed layer."""
-
-    def __init__(self, path, size):
-        self.path = path
-        if not os.path.exists(path):
-            with open(path, "wb") as f:
-                f.truncate(size)
-            log("created %s (%d MiB, sparse)" % (path, size >> 20))
-        self.fd = os.open(path, os.O_RDWR)
-        self._libc = None
-        self._punch_ok = True
-        seed_path = os.path.join(os.path.dirname(path), "seed.raw")
-        self.seed = SeedLayer(seed_path, size) if os.path.exists(seed_path) else None
-
-    def pwrite(self, buf, off):
-        if self.seed:
-            self.seed.preserve(self.fd, off, len(buf))
-        os.pwrite(self.fd, buf, off)
-
-    def write(self, rec, payload):
-        if rec.type == dmcdp.REC_WRITE:
-            self.pwrite(payload, rec.sector * 512)
-        elif rec.type in (dmcdp.REC_DISCARD, dmcdp.REC_ZERO):
-            if self.seed:
-                self.seed.preserve(self.fd, rec.sector * 512, rec.len)
-            self.punch(rec.sector * 512, rec.len)
-
-    def punch(self, off, length):
-        if self._punch_ok:
-            try:
-                if self._libc is None:
-                    import ctypes
-                    self._libc = ctypes.CDLL("libc.so.6", use_errno=True)
-                if self._libc.fallocate(self.fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE,
-                                        ctypes.c_int64(off), ctypes.c_int64(length)) == 0:
-                    return
-            except Exception:
-                pass
-            self._punch_ok = False
-        os.pwrite(self.fd, bytes(length), off)
-
-    def fsync(self):
-        os.fsync(self.fd)
-        if self.seed:
-            self.seed.fsync()
-
-
-class Daemon:
     def __init__(self, conf):
         self.conf = conf
-        self.root = os.path.join(conf["journal"], conf["node"])
-        os.makedirs(self.root, exist_ok=True)
-        self.consistent_sec = float(conf.get("consistent_sec") or 3600)
-        self.freeze_cap_sec = float(conf.get("freeze_cap_sec") or 30)
-        self.manifest_path = os.path.join(self.root, "manifest.json")
-        self.status_path = os.path.join(self.root, "status.json")
-        # pending.bin holds every record between consistent points. It MUST
-        # live on the share, never on this node's disk: the root disk is under
-        # dm-cdp, so a parked record written locally is itself captured as a
-        # new record, which is parked, which is captured... 29 Sep 2026 that
-        # loop filled a 40 GB root in five minutes and took postgres down.
-        # Replay happens before the freeze, so reading it here never stalls
-        # a frozen root.
-        self.pending_path = os.path.join(self.root, "pending.bin")
-        self.stable_mode = self.consistent_sec > 0
-        self.recovery_path = os.path.join(self.root, "recovery.json")
-        self.lock_path = os.path.join(self.root, ".rebuild.lock")
-        self.mbps = conf.get("base_copy_mbps") or 0
-        self.cycle_sec = float(conf["cycle_sec"])
-
         self.cdp_path = ensure_target(conf)
         self.dm_dev = "/dev/mapper/" + conf["dm_name"]
-        self.cdp_fd = os.open(self.cdp_path, os.O_RDONLY | os.O_NONBLOCK)
+        self.fd = os.open(self.cdp_path, os.O_RDONLY | os.O_NONBLOCK)
         try:
-            fcntl.ioctl(self.cdp_fd, dmcdp.IOC_RESET_STATS)
+            fcntl.ioctl(self.fd, dmcdp.IOC_RESET_STATS)
         except OSError:
             pass
-        st = dmcdp.status(self.cdp_fd)
-        self.size = st["dev_sectors"] * 512
-        log("reading %s (dev %d MiB, ring %d MiB)" % (self.cdp_path, self.size >> 20, st["ring_size"] >> 20))
-
-        self.manifest = load_json(self.manifest_path) or {
-            "node": conf["node"], "device": conf["device"], "dm_name": conf["dm_name"],
-            "gen": 1, "abi": dmcdp.ABI_VERSION, "size": self.size}
-        write_json(self.manifest_path, self.manifest)
-        self.seed_required = bool(conf.get("seed_required")) and "base_end_seq" not in self.manifest
-        self.replica = Replica(os.path.join(self.root, "replica.raw"), self.size)
+        self.disk = os.open(self.dm_dev, os.O_RDONLY)
+        self.size = self.status()["dev_sectors"] * 512
+        self.poller = select.poll()
+        self.poller.register(self.fd, select.POLLIN)
         self.boot_id = boot_id()
 
-        self.lock = threading.Lock()      # guards copying/deferred and each replica write
-        self.copying = None               # (start_off, end_off) chunk a copy thread is on
-        self.deferred = []                # records for that chunk, applied once it lands
-        self.base_thread = None
-        self.base_progress = {}
-        self.recovery_thread = None
-        self.recovery_queue = []        # gap seqs waiting for a recovery run
-        self.last_consistent = 0.0
-        self.recovery_done = 0
-        self.recovery_total = 0
-        self.gap_seen = None
-        self.last_seq = None
-        # seq of the last consistent point survives restarts via the manifest,
-        # so a point taken before any new record still has a real seq
-        prev = (self.manifest.get("consistent") or {}).get("seq")
-        self.last_seq = prev if isinstance(prev, int) else None
-        self.last_time = None
-        self.records = 0
-        self.bytes = 0
+    def status(self):
+        return dmcdp.status(self.fd)
 
-    # ---------------------------------------------------------------- copy protocol
-    def copy_chunk(self, dev, off, n, skip_zero=None):
-        """Copy [off, off+n) from the device into the replica without racing the
-        apply loop: flag the range (lock held only for the flag), do the I/O
-        unlocked, then apply any records that arrived for that range meanwhile
-        (they are newer than what we just wrote)."""
-        with self.lock:
-            self.copying = (off, off + n)
-            self.deferred = []
-        dev.seek(off)
-        buf = dev.read(n)
-        if buf and not (skip_zero is not None and buf == skip_zero[:len(buf)]):
-            self.replica.pwrite(buf, off)
-        with self.lock:
-            self.copying = None
-            late, self.deferred = self.deferred, []
-        for r, payload in late:
-            self.apply_one(r, payload)
-        return len(buf)
+    def wait(self, ms):
+        self.poller.poll(ms)
 
-    # ---------------------------------------------------------------- base copy
-    def base_copy(self):
-        thr = Throttle(self.mbps)
-        t0 = time.time()
-        zero = bytes(COPY_CHUNK)
-        log("base copy %s -> replica.raw at %s MB/s" % (self.dm_dev, self.mbps or "unlimited"))
-        self.base_progress = {"done": 0, "total": self.size, "started": t0, "mbps": 0.0, "eta_sec": None}
-        with open(self.dm_dev, "rb", buffering=0) as fi:
-            off = 0
-            while off < self.size and not stop:
-                n = self.copy_chunk(fi, off, min(COPY_CHUNK, self.size - off), skip_zero=zero)
-                if not n:
-                    break
-                off += n
-                el = time.time() - t0
-                rate = off / el if el > 0 else 0
-                self.base_progress.update({"done": off, "mbps": round(rate / 1048576, 1),
-                                           "eta_sec": int((self.size - off) / rate) if rate > 0 else None})
-                thr.account(n)
-        if stop:
-            log("base copy interrupted; restarts from scratch next run")
-            self.base_progress = {}
-            return
-        self.replica.fsync()
-        end_seq = dmcdp.status(self.cdp_fd)["seq_next"]
-        with self.lock:
-            self.manifest.update({"base_end_seq": end_seq, "base_time": time.time()})
-            write_json(self.manifest_path, self.manifest)
-        self.base_progress = {}
-        log("base copy done in %.0fs, base_end_seq=%d" % (time.time() - t0, end_seq))
+    def read_ring(self):
+        try:
+            return os.read(self.fd, READ_SZ)
+        except BlockingIOError:
+            return b""
 
-    # ---------------------------------------------------------------- recovery
-    def start_recovery(self, gap_seq):
-        """Read-and-clear the bitmap now, persist the extents, re-read in a thread."""
-        bm, chunk, nbits = dmcdp.read_bitmap(self.cdp_fd, clear=True)
-        extents = list(dmcdp.bitmap_extents(bm, chunk, nbits))
-        rec = {"gap_seq": gap_seq, "extents": extents, "started": time.time()}
-        write_json(self.recovery_path, rec)      # crash safety: redone on restart
-        self.recovery_thread = threading.Thread(target=self.recover, args=(rec,), daemon=False)
-        self.recovery_thread.start()
+    def read_disk(self, off, n):
+        return os.pread(self.disk, n, off)
 
-    def recover(self, rec):
-        thr = Throttle(self.mbps)
-        total = 0
-        self.recovery_total = sum(nsect * 512 for _, nsect in rec["extents"])
-        self.recovery_done = 0
-        with open(self.dm_dev, "rb", buffering=0) as dev:
-            for sector, nsect in rec["extents"]:
-                off, remaining = sector * 512, nsect * 512
-                while remaining and not stop:
-                    n = self.copy_chunk(dev, off, min(remaining, COPY_CHUNK))
-                    if not n:
-                        break
-                    off += n
-                    remaining -= n
-                    total += n
-                    self.recovery_done = total
-                    thr.account(n)
-        if stop:
-            log("bitmap recovery interrupted; redone on restart")
-            return
-        self.replica.fsync()
-        os.unlink(self.recovery_path)
-        log("bitmap recovery: %d MiB re-read (gap at seq %s)" % (total >> 20, rec["gap_seq"]))
+    def take_bitmap(self):
+        """Read-and-clear the dirty bitmap -> [(off, len)] in bytes."""
+        bm, chunk, nbits = dmcdp.read_bitmap(self.fd, clear=True)
+        return [(s * 512, n * 512) for s, n in dmcdp.bitmap_extents(bm, chunk, nbits)]
 
-    # ------------------------------------------------------- consistent point
-    def mark_consistent(self):
-        """Give the replica a point it is actually consistent AT.
-
-        Found 18 Sep 2026: both managers' replica.raw failed e2fsck at rest —
-        extents past their end, block-bitmap checksum mismatches. Nothing had
-        crashed. Writes are applied in order, but each one lands at a
-        different instant and the replica is never quiesced, so the image is
-        a smear across time: metadata that never coexisted on the live disk.
-        A rebuild from it mounted, hit a bad bitmap checksum seconds in and
-        remounted read-only.
-
-        So: freeze the filesystem, let the in-flight records land, fsync, and
-        record the sequence number reached. The replica still has no single
-        instant — but seq <= consistent_seq does, and that is the only point
-        a rebuild may use. The node stalls for the freeze (sub-second when
-        the writer is idle); postgres handles that, and heal-standby brings
-        the DB forward from the peer afterwards, so the replica does not need
-        to be current — only safe."""
-        why = ("rebuild lock" if self.paused() else
-               "bitmap recovery running" if self.recovery_active() else
-               "base copy running" if self.base_progress else None)
-        if why:
-            # Silent skips cost a day: nothing fired for 12h and the log said
-            # nothing at all. Say it, and wait a cycle before trying again.
-            log("consistent point deferred: %s" % why)
-            self.last_consistent = time.time() - max(0.0, self.consistent_sec - 60)
-            return
-        # 20 Sep 2026: the old version fsync'd replica.raw — on NFS — while /
-        # was frozen. With the share saturated by a rebuild that fsync never
-        # returned, the finally-thaw never ran, and the manager's root stayed
-        # frozen: journald, timesyncd and systemctl hung until a manual
-        # `fsfreeze -u /`. Two rules now:
-        #   1. nothing that can wait on the share happens while frozen
-        #      (read the ring, apply to the page cache; fsync after the thaw)
-        #   2. a watchdog thread thaws / at the cap no matter what the main
-        #      thread is stuck in. If it fires, the point is abandoned.
-        # Order matters:
-        #   1. replay pending.bin into replica.raw — NOT frozen, takes as long
-        #      as it takes; new records keep parking behind it
-        #   2. freeze / — only to fsync the replica and stamp the seq — thaw
-        # The freeze holds only for the fsync, so the cap is rarely hit; a
-        # watchdog thread thaws at the cap regardless.
-        if self.stable_mode:
-            try:
-                self.apply_pending()
-            except Exception as e:
-                log("consistent point abandoned: replay failed (%s)" % e)
-                return
-            if self.recovery_queue or self.recovery_active():
-                log("consistent point abandoned: a gap appeared during replay")
-                return
-        t0 = time.time()
-        wd_fired = threading.Event()
-        thawed = threading.Event()
-
-        def _thaw():
-            if not thawed.is_set():
-                thawed.set()
-                subprocess.run(["fsfreeze", "-u", "/"], capture_output=True, timeout=10)
-
-        def _watchdog():
-            if not thawed.wait(self.freeze_cap_sec):
-                wd_fired.set()
-                _thaw()
-                log("consistent point: freeze exceeded %.0fs cap — thawed by watchdog"
-                    % self.freeze_cap_sec)
-
+    def freeze(self):
         r = subprocess.run(["fsfreeze", "-f", "/"], capture_output=True, text=True, timeout=10)
         if r.returncode != 0:
-            log("consistent point: freeze refused (%s)" % (r.stderr or "").strip()[:80])
-            return
-        threading.Thread(target=_watchdog, daemon=True).start()
-        seq = None
-        try:
-            if not self.stable_mode:
-                deadline = t0 + self.freeze_cap_sec
-                pending = b""
-                while time.time() < deadline and not wd_fired.is_set():
-                    try:
-                        data = os.read(self.cdp_fd, READ_SZ)
-                    except (BlockingIOError, OSError):
-                        data = b""
-                    if not data:
-                        break
-                    pending = self.consume(pending + data)
-            seq = self.last_seq
-            self.replica.fsync()
-        except Exception as e:
-            log("consistent point abandoned: fsync failed (%s)" % e)
-            _thaw()
-            return
-        finally:
-            _thaw()
-        held = time.time() - t0
-        if wd_fired.is_set():
-            log("consistent point abandoned: freeze hit the %.0fs cap" % self.freeze_cap_sec)
-            return
-        if seq is None:
-            # nothing applied yet since seeding and no earlier point to carry:
-            # there is no seq to stand behind, so no point
-            log("consistent point skipped: no records applied yet")
-            self.last_consistent = time.time()
-            return
-        self.manifest["consistent"] = {"seq": seq, "time": time.time(), "held_sec": round(held, 2)}
-        write_json(self.manifest_path, self.manifest)
-        self.last_consistent = time.time()
-        log("consistent point at seq %s (froze %.2fs)" % (seq, held))
+            raise OSError((r.stderr or "").strip()[:80] or "fsfreeze -f failed")
 
-    def recovery_active(self):
-        return self.recovery_thread is not None and self.recovery_thread.is_alive()
+    def thaw(self):
+        subprocess.run(["fsfreeze", "-u", "/"], capture_output=True, timeout=10)
 
-    # ---------------------------------------------------------------- apply
-    def paused(self):
-        """Records are parked only while a rebuild is copying the replica."""
-        return os.path.exists(self.lock_path)
 
-    def apply_one(self, r, payload):
-        start, end = r.sector * 512, r.sector * 512 + r.len
-        with self.lock:
-            c = self.copying
-            if c is not None and start < c[1] and end > c[0]:
-                self.deferred.append((r, bytes(payload)))   # chunk in flight: apply after it lands
-                return
-            self.replica.write(r, payload)
-        self.last_seq = r.seq
-        self.records += 1
-        if r.type == dmcdp.REC_WRITE:
-            self.bytes += r.len
+# ====================================================================== daemon
+class Daemon:
+    def __init__(self, conf, dev, clock=time.time):
+        self.conf, self.dev, self.clock = conf, dev, clock
+        self.root = os.path.join(conf["journal"], conf["node"])
+        os.makedirs(self.root, exist_ok=True)
+        self.size = dev.size
+        self.ckpt_sec = float(conf.get("checkpoint_sec") or 5)
+        self.window_sec = float(conf.get("window_sec") or 86400)
+        self.freeze_cap = float(conf.get("freeze_cap_sec") or 2)
+        self.thr = Throttle(conf.get("base_copy_mbps") or 0)
+        self.p = lambda n: os.path.join(self.root, n)
+        self.manifest = load_json(self.p("manifest.json")) or {}
+        self.manifest.update({"node": conf["node"], "size": self.size, "format": "journal-1"})
+        self.w = None                 # journal writer; None until a base exists
+        self.work = []                # [(off, len)] still to re-read into the journal
+        self.work_total = self.work_done = 0
+        self.resync = None            # {"pos", "view", "touched"} while comparing after a reboot
+        self.kseq = None              # last kernel seq appended
+        self.records = self.bytes = 0
+        self.last_ckpt_try = 0.0
+        self.last_retain = 0.0
+        self.last_status = 0.0
+        self.note = None              # last notable event, shown in status
+        self.points = []              # [(seq, time)] recoverable, oldest first; main loop only
+        self.retainer = None
+        self.folded_to = None         # set by the retention thread
 
-    def consume(self, buf):
-        """Apply or park every complete record in buf. Returns the unconsumed tail."""
-        off = 0
-        # Stable mode: EVERY record is parked and applied only at the next
-        # consistent point, so replica.raw never changes between points and is
-        # always the last stable image. Found 20-21 Sep 2026: applying records
-        # as they arrive left replica.raw as a smear across time that failed
-        # e2fsck at rest ("Duplicate or bad block in use") and rebuilt nodes
-        # went read-only seconds after boot. The seed image (never touched by
-        # live applies) rebuilt clean.
-        park = self.paused() or self.stable_mode
-        parked = bytearray()
-        for r, payload in dmcdp.iter_records(buf):
-            if r.flags & dmcdp.F_GAP_BEFORE and r.seq != self.gap_seen:
-                self.gap_seen = r.seq
-                self.recovery_queue.append(r.seq)
-            if park:
-                parked += buf[off:off + r.rec_len]
+    # ------------------------------------------------------------- startup
+    def start(self):
+        st = self.dev.status()
+        if self.kseq is None and st["ring_used"] == 0:
+            self.kseq = st["seq_next"] - 1          # nothing in flight: all earlier seqs are gone
+        base = self.p("base.raw")
+        old = self.p("replica.raw")
+        seeded = (self.manifest.get("seeded") or {}).get("boot_id") == self.dev.boot_id
+        if not os.path.exists(base) and os.path.exists(old) and seeded:
+            self._adopt(old, drain=True)                     # fresh seed, this boot
+        elif not os.path.exists(base) and os.path.exists(old):
+            self._adopt(old, drain=False)                    # pre-journal replica: compare it
+            self._start_resync("migrated from replica.raw")
+        elif os.path.exists(base):
+            self._open_writer()
+            rec = load_json(self.p("recovery.json"))
+            if rec:                                          # crash during a drain: redo it
+                self._queue(rec["extents"], persist=False)
+            if self.manifest.get("boot_id") != self.dev.boot_id:
+                self._start_resync("node rebooted")
+        else:
+            log("waiting for seed (rkcdp-seed); nothing journaled until then")
+
+    def _adopt(self, replica, drain):
+        os.rename(replica, self.p("base.raw"))
+        for junk in ("seed.raw", "pending.bin"):
+            if os.path.exists(self.p(junk)):
+                os.unlink(self.p(junk))
+        J.write_meta(self.root, {"folded_seq": 0, "time": None})   # base alone is no point
+        self._open_writer()
+        if drain:
+            self._queue(self.dev.take_bitmap())
+            log("seed adopted (boot %s); draining changes since boot" % self.dev.boot_id[:8])
+
+    def _open_writer(self):
+        self.w = J.Writer(self.root)
+        self.points = J.checkpoints(self.root)
+
+    # ------------------------------------------------------------- re-read work
+    def _queue(self, extents, persist=True):
+        """Add ranges to re-read, merged with what is already queued: one later
+        read of a chunk covers every write before it, so overlap is waste
+        (repeated overflows otherwise grow the backlog without bound)."""
+        before = sum(n for _, n in self.work)
+        ranges = sorted([tuple(e) for e in extents] + self.work)
+        merged = []
+        for off, n in ranges:
+            if merged and off <= merged[-1][0] + merged[-1][1]:
+                end = max(merged[-1][0] + merged[-1][1], off + n)
+                merged[-1] = (merged[-1][0], end - merged[-1][0])
             else:
-                self.apply_one(r, payload)
+                merged.append((off, n))
+        self.work = merged
+        self.work_total += sum(n for _, n in merged) - before
+        if persist:
+            write_json(self.p("recovery.json"), {"extents": self.work, "time": self.clock()})
+
+    def _step_work(self):
+        """Re-read one chunk of queued extents and append it. Same thread as
+        the ring, so the chunk lands after every record already appended."""
+        off, n = self.work[0]
+        k = min(n, CHUNK)
+        self._append_read(off, k)
+        self.work_done += k
+        if k == n:
+            self.work.pop(0)
+        else:
+            self.work[0] = (off + k, n - k)
+        if not self.work:
+            if os.path.exists(self.p("recovery.json")):
+                os.unlink(self.p("recovery.json"))
+            log("re-read done: %d MiB" % (self.work_total >> 20))
+            self.work_total = self.work_done = 0
+
+    def _append_read(self, off, n):
+        data = self.dev.read_disk(off, n)
+        self.thr.account(len(data))
+        self.w.write(self.w.last_seq + 1, self.clock(), off, data)
+
+    def _start_resync(self, why):
+        log("resync (%s): comparing the disk with the journal" % why)
+        self.resync = {"pos": 0, "view": J.PointView(self.root, tail=True), "touched": set()}
+        self.note = "resync: " + why
+
+    def _step_resync(self):
+        rs = self.resync
+        off = rs["pos"]
+        n = min(CHUNK, self.size - off)
+        if off // CHUNK in rs["touched"]:
+            self._append_read(off, n)               # journal moved since the view: take the disk
+        else:
+            disk = self.dev.read_disk(off, n)
+            self.thr.account(len(disk))
+            if disk != rs["view"].read(off, n):
+                self.w.write(self.w.last_seq + 1, self.clock(), off, disk)
+        rs["pos"] = off + n
+        if rs["pos"] >= self.size:
+            rs["view"].close()
+            self.resync = None
+            log("resync done")
+
+    def busy(self):
+        return bool(self.work) or self.resync is not None
+
+    # ------------------------------------------------------------- ring
+    def consume(self, buf):
+        """Append every complete record in buf; return the unconsumed tail."""
+        off = 0
+        for r, payload in dmcdp.iter_records(buf):
+            self._apply(r, payload)
             off += r.rec_len
-        if parked:
-            with open(self.pending_path, "ab") as f:
-                f.write(parked)
         return buf[off:]
 
-    def apply_pending(self):
-        """Apply records parked in pending.bin, in order, streaming (never load it whole)."""
-        if not os.path.exists(self.pending_path):
-            return
-        n = 0
-        tail = b""
-        with open(self.pending_path, "rb") as f:
-            while True:
-                chunk = f.read(READ_SZ)
-                if not chunk:
-                    break
-                buf = tail + chunk
-                off = 0
-                for r, payload in dmcdp.iter_records(buf):
-                    self.apply_one(r, payload)
-                    n += 1
-                    off += r.rec_len
-                tail = buf[off:]
-        os.unlink(self.pending_path)
-        if n:
-            log("applied %d parked records" % n)
-
-    # ---------------------------------------------------------------- seed
-    def check_seed(self):
-        """rkcdp-seed writes manifest.seeded = {boot_id, time} once replica.raw
-        holds a copy of the disk taken during this boot. Everything written
-        since boot is in the kernel bitmap, so one recovery brings the replica
-        current. A seed from another boot is unusable (bitmap gone): base copy."""
-        m = load_json(self.manifest_path) or {}
-        seed = m.get("seeded")
-        if not seed:
-            return
-        self.manifest = m
-        self.seed_required = False
-        seed_path = os.path.join(self.root, "seed.raw")
-        if self.replica.seed is None and os.path.exists(seed_path):
-            self.replica.seed = SeedLayer(seed_path, self.size)
-        if seed.get("boot_id") == self.boot_id:
-            log("seed adopted (boot %s); draining changes since boot from the bitmap" % self.boot_id[:8])
-            self.recovery_queue.append(-1)          # sentinel: not a ring gap, a seed drain
-            self.manifest.update({"base_end_seq": 0, "base_time": seed.get("time", time.time())})
-            write_json(self.manifest_path, self.manifest)
+    def _apply(self, r, payload):
+        if r.flags & dmcdp.F_GAP_BEFORE and self.w is not None:
+            ext = self.dev.take_bitmap()            # lost writes are in the bitmap
+            log("ring overflow before seq %d: re-reading %d MiB" % (r.seq, sum(n for _, n in ext) >> 20))
+            self._queue(ext)
+        self.kseq = r.seq
+        if self.w is None or r.flags & dmcdp.F_ERROR:
+            return                                  # no base yet: the bitmap covers it
+        off, t = r.sector * 512, r.ts_ns / 1e9
+        if r.type == dmcdp.REC_WRITE:
+            self.w.write(self.w.last_seq + 1, t, off, payload)
+            self.bytes += r.len
+        elif r.type in (dmcdp.REC_DISCARD, dmcdp.REC_ZERO):
+            self.w.zero(self.w.last_seq + 1, t, off, r.len)
         else:
-            log("seed is from a different boot; falling back to a base copy")
-            self.base_thread = threading.Thread(target=self.base_copy, daemon=False)
-            self.base_thread.start()
+            return
+        self.records += 1
+        if self.resync is not None:
+            self.resync["touched"].update(range(off // CHUNK, (off + max(r.len, 1) - 1) // CHUNK + 1))
 
-    # ---------------------------------------------------------------- status
-    def status_loop(self):
-        while not stop:
-            try:
-                self.write_status()
-            except Exception as e:
-                log("status: %s" % e)
-            time.sleep(1.0)
+    # ------------------------------------------------------------- checkpoint
+    def checkpoint(self, pending=b""):
+        """Freeze /, collect every record submitted before the freeze, thaw,
+        append them, then the checkpoint. Returns (checkpoint seq or None,
+        unconsumed tail)."""
+        t0 = self.clock()
+        thawed = threading.Event()
+        capped = threading.Event()
+
+        def thaw():
+            if not thawed.is_set():
+                thawed.set()
+                self.dev.thaw()
+
+        def watchdog():
+            if not thawed.wait(self.freeze_cap):
+                capped.set()
+                thaw()
+
+        try:
+            self.dev.freeze()
+        except OSError as e:
+            self.note = "checkpoint: freeze refused (%s)" % e
+            return None, pending
+        threading.Thread(target=watchdog, daemon=True).start()
+        buf = pending
+        lost = False
+        try:
+            st0 = self.dev.status()
+            s_next = st0["seq_next"]
+            while not capped.is_set():
+                if self.dev.status()["overflows"] > st0["overflows"]:
+                    lost = True                      # a record before s_next was dropped:
+                    break                            # it will never arrive, stop waiting
+                last = self._last_seq_in(buf)
+                if (last if last is not None else self.kseq or -1) >= s_next - 1 or s_next == 0:
+                    break
+                data = self.dev.read_ring()          # memory only: no share I/O while frozen
+                if data:
+                    buf += data
+                else:
+                    self.dev.wait(20)
+        finally:
+            thaw()
+        if capped.is_set():
+            self.note = "checkpoint abandoned: freeze hit the %.0fs cap" % self.freeze_cap
+            log(self.note)
+            return None, self.consume(buf)
+        cut = self._cut_at(buf, s_next)
+        self.consume(buf[:cut])                      # whole records only: no tail
+        if lost and not self.work:
+            self._queue(self.dev.take_bitmap())      # the GAP record may not have come yet
+        if self.busy():
+            self.note = "checkpoint abandoned: ring overflow during freeze"
+            return None, self.consume(buf[cut:])
+        seq = self.w.last_seq + 1
+        self.w.checkpoint(seq, t0)
+        self.points.append((seq, t0))
+        tail = self.consume(buf[cut:])
+        if self.manifest.get("boot_id") != self.dev.boot_id or "base_end_seq" not in self.manifest:
+            self.manifest.update({"boot_id": self.dev.boot_id, "base_end_seq": seq})
+            write_json(self.p("manifest.json"), self.manifest)
+        self.note = None
+        return seq, tail
+
+    @staticmethod
+    def _last_seq_in(buf):
+        last = None
+        for r, _ in dmcdp.iter_records(buf):
+            last = r.seq
+        return last
+
+    @staticmethod
+    def _cut_at(buf, s_next):
+        """Byte offset of the first record with seq >= s_next (or end)."""
+        off = 0
+        for r, _ in dmcdp.iter_records(buf):
+            if r.seq >= s_next:
+                return off
+            off += r.rec_len
+        return off
+
+    # ------------------------------------------------------------- loop
+    def step(self, pending=b""):
+        """One iteration. Returns the unconsumed ring tail."""
+        busy = self.w is not None and self.busy()
+        self.dev.wait(0 if busy else 200)
+        data = self.dev.read_ring()
+        if data:
+            pending = self.consume(pending + data)
+        if self.w is None:
+            if (load_json(self.p("manifest.json")) or {}).get("seeded"):
+                self.manifest.update(load_json(self.p("manifest.json")))
+                self.start()
+            return pending
+        if self.work:
+            self._step_work()
+        elif self.resync is not None:
+            self._step_resync()
+        now = self.clock()
+        if not self.busy() and now - self.last_ckpt_try >= self.ckpt_sec:
+            self.last_ckpt_try = now
+            _, pending = self.checkpoint(pending)
+        if self.folded_to is not None:
+            f, self.folded_to = self.folded_to, None
+            self.points = [p for p in self.points if p[0] >= f]
+        if now - self.last_retain >= 60 and not (self.retainer and self.retainer.is_alive()):
+            self.last_retain = now
+            self.retainer = threading.Thread(target=self._retain, args=(now,), daemon=True)
+            self.retainer.start()
+        if now - self.last_status >= 1:
+            self.last_status = now
+            self.write_status()
+        return pending
+
+    def _retain(self, now):
+        """Fold points older than the window into base.raw. Own thread: a long
+        fold must never stall the ring. Only whole closed segments are deleted;
+        the writer only ever appends to the newest."""
+        try:
+            J.retain(self.root, self.window_sec, now)
+            self.folded_to = J.read_meta(self.root)["folded_seq"]   # main loop prunes
+        except Exception as e:
+            self.note = "retention: %s" % e
+            log(self.note)
+
+    def state(self):
+        if self.w is None:
+            return "WAITING"
+        if self.work:
+            return "RECOVERING"
+        if self.resync is not None:
+            return "RESYNC"
+        return "CDP"
 
     def write_status(self):
-        st = dmcdp.status(self.cdp_fd)
-        if self.seed_required:
-            state = "WAITING"          # replica must be seeded by setup first
-        elif self.base_progress:
-            state = "SYNCING"
-        elif self.recovery_active() or self.recovery_queue:
-            state = "RECOVERING"
-        elif os.path.exists(self.lock_path):
-            state = "PAUSED"
-        elif st["flags"] & dmcdp.S_OVERFLOWED:
-            state = "BITMAP"
-        else:
-            state = "CDP"
-        rec = load_json(self.recovery_path)
-        write_json(self.status_path, {
-            "node": self.conf["node"], "state": state, "time": time.time(), "boot_id": self.boot_id,
-            "last_seq": self.last_seq, "last_time": self.last_time,
-            "seq_next": st["seq_next"], "ring_used": st["ring_used"], "ring_size": st["ring_size"],
-            "overflows": st["overflows"], "records": self.records, "bytes": self.bytes,
-            "base_copy": dict(self.base_progress) if self.base_progress else None,
-            "recovery_gap_seq": rec["gap_seq"] if rec else None,
-            "recovery_done": self.recovery_done if self.recovery_active() else None,
-            "recovery_total": self.recovery_total if self.recovery_active() else None,
-            "consistent": self.manifest.get("consistent"),
-            "pending_bytes": os.path.getsize(self.pending_path) if os.path.exists(self.pending_path) else 0,
+        st = self.dev.status()
+        pts = list(self.points)
+        busy_total = self.work_total if self.work else (self.size if self.resync else None)
+        busy_done = self.work_done if self.work else (self.resync["pos"] if self.resync else None)
+        write_json(self.p("status.json"), {
+            "node": self.conf["node"], "state": self.state(), "time": self.clock(),
+            "boot_id": self.dev.boot_id, "kseq": self.kseq, "seq_next": st["seq_next"],
+            "ring_used": st["ring_used"], "ring_size": st["ring_size"], "overflows": st["overflows"],
+            "records": self.records, "bytes": self.bytes,
+            "recovery_done": busy_done, "recovery_total": busy_total,
+            "consistent": ({"seq": pts[-1][0], "time": pts[-1][1]} if pts else None),
+            "points": {"count": len(pts), "oldest": pts[0][1] if pts else None,
+                       "newest": pts[-1][1] if pts else None},
+            "note": self.note,
         })
 
-    def node_json(self):
-        macs = {}
-        for n in os.listdir("/sys/class/net"):
-            if n == "lo":
-                continue
-            try:
-                with open("/sys/class/net/%s/address" % n) as f:
-                    macs[n] = f.read().strip()
-            except OSError:
-                pass
-        mem_kb = 0
-        with open("/proc/meminfo") as f:
-            for line in f:
-                if line.startswith("MemTotal:"):
-                    mem_kb = int(line.split()[1])
-        return {"hostname": socket.gethostname(), "device": self.conf["device"], "disk_bytes": self.size,
-                "cpus": os.cpu_count(), "mem_mb": mem_kb // 1024, "macs": macs,
-                "ips": run(["hostname", "-I"], check=False).stdout.split(),
-                "firmware": "efi" if os.path.exists("/sys/firmware/efi") else "bios", "time": time.time()}
-
-    # ---------------------------------------------------------------- main loop
-    def main(self):
-        prev = load_json(self.recovery_path)
-        if prev:
-            log("resuming interrupted bitmap recovery (gap at seq %s)" % prev.get("gap_seq"))
-            self.recovery_thread = threading.Thread(target=self.recover, args=(prev,), daemon=False)
-            self.recovery_thread.start()
-        if "base_end_seq" not in self.manifest and not self.seed_required:
-            self.base_thread = threading.Thread(target=self.base_copy, daemon=False)
-            self.base_thread.start()
-        if self.seed_required:
-            log("waiting for seed (setup stage seed_mgr_replica); no base copy")
-
-        log("consistent point: every %.0fs (freeze cap %.0fs)"
-            % (self.consistent_sec, self.freeze_cap_sec) if self.consistent_sec > 0
-            else "consistent point: disabled")
-
-        poll = select.poll()
-        poll.register(self.cdp_fd, select.POLLIN)
+    def run(self):
+        self.start()
+        threading.Thread(target=self._node_json_loop, daemon=True).start()
         pending = b""
-        last_cycle = time.time()
-        threading.Thread(target=self.status_loop, daemon=True).start()
-        last_node = 0.0
-
         while not stop:
-            poll.poll(200)
             try:
-                data = os.read(self.cdp_fd, READ_SZ)
-            except BlockingIOError:
-                data = b""
+                pending = self.step(pending)
             except OSError as e:
-                log("read error: %s" % e)
+                log("loop error: %s" % e)
                 time.sleep(1)
-                continue
-            if data:
-                pending = self.consume(pending + data)
-
-            # seeded by setup? adopt it: replica = disk at boot + bitmap since boot
-            if self.seed_required:
-                self.check_seed()
-
-            # a queued recovery starts once the base copy is done and no other recovery runs
-            if self.recovery_queue and not self.recovery_active() and not self.base_progress:
-                self.start_recovery(self.recovery_queue.pop(0))
-            # recovery finished / rebuild lock gone -> apply what was parked
-            # (stable mode applies only at consistent points)
-            if not self.paused() and not self.stable_mode and os.path.exists(self.pending_path):
-                self.apply_pending()
-
-            now = time.time()
-            if now - last_cycle >= self.cycle_sec:
-                self.replica.fsync()
-                self.last_time = now
-                last_cycle = now
-            if self.consistent_sec > 0 and now - self.last_consistent >= self.consistent_sec \
-                    and "base_end_seq" in self.manifest:
-                self.mark_consistent()
-            if now - last_node > 3600:
-                write_json(os.path.join(self.root, "node.json"), self.node_json())
-                last_node = now
-
-        for t in (self.base_thread, self.recovery_thread):
-            if t is not None and t.is_alive():
-                t.join(30)
-        self.replica.fsync()
+        if self.w is not None:
+            self.consume(pending + self.dev.read_ring())
+            self.w.close()
         self.write_status()
         log("stopped")
+
+    def _node_json_loop(self):
+        while not stop:
+            try:
+                write_json(self.p("node.json"), node_json(self.conf, self.size))
+            except Exception as e:
+                log("node.json: %s" % e)
+            time.sleep(3600)
+
+
+def node_json(conf, size):
+    macs = {}
+    for n in os.listdir("/sys/class/net"):
+        if n == "lo":
+            continue
+        try:
+            with open("/sys/class/net/%s/address" % n) as f:
+                macs[n] = f.read().strip()
+        except OSError:
+            pass
+    mem_kb = 0
+    with open("/proc/meminfo") as f:
+        for line in f:
+            if line.startswith("MemTotal:"):
+                mem_kb = int(line.split()[1])
+    return {"hostname": socket.gethostname(), "device": conf["device"], "disk_bytes": size,
+            "cpus": os.cpu_count(), "mem_mb": mem_kb // 1024, "macs": macs,
+            "ips": run(["hostname", "-I"], check=False).stdout.split(),
+            "firmware": "efi" if os.path.exists("/sys/firmware/efi") else "bios", "time": time.time()}
 
 
 def main():
     signal.signal(signal.SIGTERM, on_sig)
     signal.signal(signal.SIGINT, on_sig)
-    Daemon(load_conf()).main()
+    conf = load_conf()
+    Daemon(conf, Device(conf)).run()
 
 
 if __name__ == "__main__":
