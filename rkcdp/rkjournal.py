@@ -1,0 +1,343 @@
+# SPDX-License-Identifier: GPL-2.0
+"""
+rkjournal - per-node CDP journal: base.raw + append-only write log.
+
+  <node>/base.raw          the disk as of base.meta["folded_seq"]
+  <node>/base.meta         {"folded_seq": N, "time": T}
+  <node>/journal/seg-<first seq, 20 digits>.jnl   append-only segments
+
+Record = 40-byte header + data:
+  magic "RKJ1" | type u8 | pad 3 | seq u64 | time f64 | offset u64 | length u32 | crc32 u32
+  type W (1): a write of `length` bytes at `offset`; crc covers the data.
+  type C (2): a checkpoint - the filesystem was frozen at `time`; recoverable.
+
+Point T (a checkpoint seq) = base.raw + every W with folded_seq < seq <= T,
+applied in seq order. Nothing is ever rewritten: fold applies old records into
+base.raw, records folded_seq, and only then deletes whole segments, so a crash
+at any moment leaves every remaining checkpoint intact (re-folding is
+idempotent).
+"""
+import bisect
+import json
+import os
+import struct
+import zlib
+
+MAGIC = b"RKJ1"
+HDR = struct.Struct("<4sB3xQdQII")
+W, C = 1, 2
+SEG_BYTES = 256 << 20
+BLOCK = 4 << 20
+
+
+class JournalError(Exception):
+    pass
+
+
+def seg_dir(node_dir):
+    return os.path.join(node_dir, "journal")
+
+
+def segments(node_dir):
+    d = seg_dir(node_dir)
+    if not os.path.isdir(d):
+        return []
+    names = sorted(n for n in os.listdir(d) if n.startswith("seg-") and n.endswith(".jnl"))
+    return [os.path.join(d, n) for n in names]
+
+
+def read_meta(node_dir):
+    try:
+        with open(os.path.join(node_dir, "base.meta")) as f:
+            return json.load(f)
+    except FileNotFoundError:
+        return {"folded_seq": 0, "time": None}
+
+
+def write_meta(node_dir, meta):
+    p = os.path.join(node_dir, "base.meta")
+    tmp = p + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(meta, f)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, p)
+    _fsync_dir(node_dir)
+
+
+def _fsync_dir(d):
+    fd = os.open(d, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+# ------------------------------------------------------------------ writer
+class Writer:
+    """Append records. Not thread-safe: one writer per node (rkcdpd)."""
+
+    def __init__(self, node_dir, seg_bytes=SEG_BYTES):
+        self.node_dir = node_dir
+        self.seg_bytes = seg_bytes
+        os.makedirs(seg_dir(node_dir), exist_ok=True)
+        self.fd = None
+        self.size = 0
+        self._cut_torn_tail()
+        self.last_seq = last_seq(node_dir)
+
+    def _cut_torn_tail(self):
+        """A crash mid-append leaves a partial record at the end of the last
+        segment; cut it so new records are not hidden behind it."""
+        segs = segments(self.node_dir)
+        if not segs:
+            return
+        good = 0
+        for r in iter_records(self.node_dir):
+            if r[5] == segs[-1]:
+                good = r[6] + r[4]          # data_pos + length
+        if os.path.getsize(segs[-1]) > good:
+            os.truncate(segs[-1], good)
+
+    def _open(self, seq):
+        if self.fd is not None:
+            os.fsync(self.fd)
+            os.close(self.fd)
+        p = os.path.join(seg_dir(self.node_dir), "seg-%020d.jnl" % seq)
+        self.fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
+        self.size = os.fstat(self.fd).st_size
+        _fsync_dir(seg_dir(self.node_dir))
+
+    def _append(self, rtype, seq, t, off, data):
+        if seq <= self.last_seq:
+            raise JournalError("seq %d not after %d" % (seq, self.last_seq))
+        if self.fd is None or self.size >= self.seg_bytes:
+            self._open(seq)
+        hdr = HDR.pack(MAGIC, rtype, seq, t, off, len(data), zlib.crc32(data))
+        os.write(self.fd, hdr + data)
+        self.size += HDR.size + len(data)
+        self.last_seq = seq
+
+    def write(self, seq, t, offset, data):
+        self._append(W, seq, t, offset, bytes(data))
+
+    def checkpoint(self, seq, t):
+        """Call while the filesystem is frozen and every write before it is appended."""
+        self._append(C, seq, t, 0, b"")
+        self.sync()
+
+    def sync(self):
+        if self.fd is not None:
+            os.fsync(self.fd)
+
+    def close(self):
+        if self.fd is not None:
+            os.fsync(self.fd)
+            os.close(self.fd)
+            self.fd = None
+
+
+# ------------------------------------------------------------------ reader
+def iter_records(node_dir, with_data=False):
+    """Yield (rtype, seq, time, offset, length, path, data_pos[, data]) in seq order.
+    A torn tail on the LAST segment ends iteration; damage anywhere else raises."""
+    segs = segments(node_dir)
+    for i, p in enumerate(segs):
+        last = i == len(segs) - 1
+        with open(p, "rb") as f:
+            pos = 0
+            while True:
+                hdr = f.read(HDR.size)
+                if not hdr:
+                    break
+                bad = None
+                if len(hdr) < HDR.size:
+                    bad = "short header"
+                else:
+                    magic, rtype, seq, t, off, ln, crc = HDR.unpack(hdr)
+                    if magic != MAGIC or rtype not in (W, C):
+                        bad = "bad header"
+                    else:
+                        data = f.read(ln)
+                        if len(data) < ln:
+                            bad = "short data"
+                        elif zlib.crc32(data) != crc:
+                            bad = "crc mismatch"
+                if bad:
+                    if last:
+                        return            # torn tail: the writer died mid-append
+                    raise JournalError("%s at %s+%d" % (bad, p, pos))
+                rec = (rtype, seq, t, off, ln, p, pos + HDR.size)
+                yield rec + (data,) if with_data else rec
+                pos += HDR.size + ln
+
+
+def last_seq(node_dir):
+    s = read_meta(node_dir)["folded_seq"]
+    for r in iter_records(node_dir):
+        s = r[1]
+    return s
+
+
+def checkpoints(node_dir):
+    """[(seq, time)] of every recoverable point still in the journal, oldest first.
+    The base itself (folded_seq) is also a point when it has a time."""
+    meta = read_meta(node_dir)
+    floor = meta.get("folding_to")          # a fold was interrupted: base is past
+    pts = [(meta["folded_seq"], meta["time"])] if meta.get("time") and not floor else []
+    pts += [(r[1], r[2]) for r in iter_records(node_dir)
+            if r[0] == C and r[1] > meta["folded_seq"] and (not floor or r[1] >= floor)]
+    return pts
+
+
+# ------------------------------------------------------------------ point view
+class ExtentMap:
+    """Non-overlapping [start, end) -> (path, file_pos of start). Later inserts win."""
+
+    def __init__(self):
+        self.starts, self.ents = [], []      # ents[i] = (start, end, path, pos)
+
+    def insert(self, start, end, path, pos):
+        i = bisect.bisect_right(self.starts, start) - 1
+        if i < 0:
+            i = 0
+        new = []
+        j = i
+        while j < len(self.ents) and self.ents[j][0] < end:
+            s, e, p, q = self.ents[j]
+            if e > start:
+                if s < start:
+                    new.append((s, start, p, q))
+                if e > end:
+                    new.append((end, e, p, q + (end - s)))
+            else:
+                new.append((s, e, p, q))
+            j += 1
+        new.append((start, end, path, pos))
+        new.sort()
+        self.ents[i:j] = new
+        self.starts[i:j] = [x[0] for x in new]
+
+    def covering(self, off, ln):
+        """Extents overlapping [off, off+ln), in order."""
+        end = off + ln
+        i = max(bisect.bisect_right(self.starts, off) - 1, 0)
+        while i < len(self.ents) and self.ents[i][0] < end:
+            s, e, p, q = self.ents[i]
+            if e > off:
+                yield s, e, p, q
+            i += 1
+
+    def __len__(self):
+        return len(self.ents)
+
+
+class PointView:
+    """Read-only view of the disk at checkpoint `seq` (None = latest checkpoint)."""
+
+    def __init__(self, node_dir, seq=None):
+        self.node_dir = node_dir
+        meta = read_meta(node_dir)
+        pts = checkpoints(node_dir)
+        if not pts:
+            raise JournalError("no recoverable point")
+        if seq is None:
+            seq = pts[-1][0]
+        if seq not in {p[0] for p in pts}:
+            raise JournalError("seq %d is not a checkpoint" % seq)
+        self.seq = seq
+        self.time = dict(pts)[seq]
+        self.base = os.open(os.path.join(node_dir, "base.raw"), os.O_RDONLY)
+        self.size = os.fstat(self.base).st_size
+        self.map = ExtentMap()
+        for rtype, rseq, _t, off, ln, path, pos in iter_records(node_dir):
+            if rseq > seq:
+                break
+            if rtype == W and rseq > meta["folded_seq"] and ln:
+                self.map.insert(off, off + ln, path, pos)
+        self._fds = {}
+
+    def _fd(self, path):
+        fd = self._fds.get(path)
+        if fd is None:
+            fd = self._fds[path] = os.open(path, os.O_RDONLY)
+        return fd
+
+    def read(self, off, ln):
+        ln = max(0, min(ln, self.size - off))
+        out = bytearray(os.pread(self.base, ln, off).ljust(ln, b"\0"))
+        for s, e, p, q in self.map.covering(off, ln):
+            a, b = max(s, off), min(e, off + ln)
+            out[a - off:b - off] = os.pread(self._fd(p), b - a, q + (a - s))
+        return bytes(out)
+
+    def export(self, target, progress=None, target_zeroed=True):
+        """Write the whole point to `target` (file or block device)."""
+        fd = os.open(target, os.O_WRONLY | os.O_CREAT, 0o644)
+        try:
+            zero = bytes(BLOCK)
+            done = 0
+            while done < self.size:
+                n = min(BLOCK, self.size - done)
+                buf = self.read(done, n)
+                if not (target_zeroed and buf == zero[:n]):
+                    os.pwrite(fd, buf, done)
+                done += n
+                if progress:
+                    progress(done, self.size)
+            if os.path.isfile(target):
+                os.ftruncate(fd, self.size)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+    def close(self):
+        os.close(self.base)
+        for fd in self._fds.values():
+            os.close(fd)
+
+
+# ------------------------------------------------------------------ retention
+def fold(node_dir, upto_seq, progress=None):
+    """Apply every write up to checkpoint `upto_seq` into base.raw, then drop
+    the segments that hold nothing newer. Crash-safe at every step."""
+    meta = read_meta(node_dir)
+    if upto_seq <= meta["folded_seq"]:
+        return
+    pts = dict(checkpoints(node_dir))
+    if upto_seq not in pts:
+        raise JournalError("seq %d is not a checkpoint" % upto_seq)
+    if meta.get("folding_to", upto_seq) != upto_seq:
+        raise JournalError("an interrupted fold to %d must finish first" % meta["folding_to"])
+    # from here base.raw stops matching folded_seq: hide every point below upto_seq
+    write_meta(node_dir, dict(meta, folding_to=upto_seq))
+    base = os.open(os.path.join(node_dir, "base.raw"), os.O_WRONLY)
+    try:
+        for rtype, seq, _t, off, _ln, _p, _pos, data in iter_records(node_dir, with_data=True):
+            if seq > upto_seq:
+                break
+            if rtype == W and seq > meta["folded_seq"]:
+                os.pwrite(base, data, off)
+                if progress:
+                    progress(seq, upto_seq)
+        os.fsync(base)
+    finally:
+        os.close(base)
+    write_meta(node_dir, {"folded_seq": upto_seq, "time": pts[upto_seq]})
+    segs = segments(node_dir)
+    for i, p in enumerate(segs[:-1]):          # never delete the open segment
+        nxt_first = int(os.path.basename(segs[i + 1])[4:24])
+        if nxt_first - 1 <= upto_seq:
+            os.remove(p)
+    _fsync_dir(seg_dir(node_dir))
+
+
+def retain(node_dir, window_sec, now):
+    """Fold to the newest checkpoint older than the window (finishing any
+    interrupted fold first)."""
+    pending = read_meta(node_dir).get("folding_to")
+    if pending:
+        fold(node_dir, pending)
+    old = [s for s, t in checkpoints(node_dir) if t is not None and t <= now - window_sec]
+    if old:
+        fold(node_dir, old[-1])
