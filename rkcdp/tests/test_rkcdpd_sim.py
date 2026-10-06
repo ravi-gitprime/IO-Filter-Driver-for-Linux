@@ -179,3 +179,39 @@ if __name__ == "__main__":
         for cap in (64 << 20, 3 << 20):        # roomy ring, and one that overflows
             n1, n2, ov = scenario(seed, cap)
             print("ok seed=%d ring=%dK points=%d->%d overflows=%d" % (seed, cap >> 10, n1, n2, ov))
+
+
+def drain_skips_what_the_seed_has(seed):
+    """6 Oct: tgt11's drain journaled every block written since boot, though
+    the seed copy already held them - GBs stored twice. The drain must journal
+    only blocks that differ from the seed."""
+    rnd = random.Random(seed)
+    tmp = tempfile.mkdtemp()
+    conf = {"journal": tmp, "node": "n1", "device": None, "base_copy_mbps": 0,
+            "checkpoint_sec": 3, "window_sec": 10 ** 9, "freeze_cap_sec": 1}
+    root = os.path.join(tmp, "n1")
+    os.makedirs(root)
+    dev = FakeDev(rnd)
+    workload(dev, rnd, 300)                       # since boot: most of the disk is dirty
+    dev.inflight.clear(); dev.ring.clear()
+    dirty = sum(n for _, n in [(a, b) for a, b in [(c * BM_CHUNK, BM_CHUNK) for c in dev.bitmap]])
+    rep = bytearray(dev.disk)                     # seed copy; then one write lands mid-copy
+    dev.lost_write(0, b"Q" * 4096)                # changed after the copy, before rkcdpd
+    dev.bitmap.add(0)
+    open(os.path.join(root, "replica.raw"), "wb").write(rep)
+    json.dump({"seeded": {"boot_id": dev.boot_id, "time": 1}}, open(os.path.join(root, "manifest.json"), "w"))
+    d = rkcdpd.Daemon(conf, dev, clock=Clock())
+    d.start()
+    snaps = {}
+    run_until_quiet(d, dev, snaps, b"", 400)
+    assert not d.work, "drain did not finish"
+    jbytes = sum(os.path.getsize(p) for p in J.segments(root))
+    verify(root, snaps)
+    assert jbytes < rkcdpd.DIFF_BLK + (8 << 10), "journal %d bytes for %d dirty: drain stored the seed again" % (jbytes, dirty)
+    return dirty, jbytes
+
+
+if __name__ == "__main__":
+    for seed in range(3):
+        dirty, jb = drain_skips_what_the_seed_has(seed)
+        print("ok drain seed=%d dirty=%dK journal=%dK" % (seed, dirty >> 10, jb >> 10))

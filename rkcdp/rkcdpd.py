@@ -51,6 +51,7 @@ import rkjournal as J  # noqa: E402
 CONF = "/etc/rkcdp/rkcdp.conf"
 READ_SZ = 16 << 20
 CHUNK = 4 << 20
+DIFF_BLK = 64 << 10      # granularity of what a compare appends
 
 stop = False
 
@@ -229,6 +230,7 @@ class Daemon:
         self.w = None                 # journal writer; None until a base exists
         self.work = []                # [(off, len)] still to re-read into the journal
         self.work_total = self.work_done = 0
+        self.dview = None             # {"view", "touched"} while re-reading queued extents
         self.resync = None            # {"pos", "view", "touched"} while comparing after a reboot
         self.kseq = None              # last kernel seq appended
         self.records = self.bytes = 0
@@ -305,17 +307,36 @@ class Daemon:
             write_json(self.p("recovery.json"), {"extents": self.work, "time": self.clock()})
 
     def _step_work(self):
-        """Re-read one chunk of queued extents and append it. Same thread as
-        the ring, so the chunk lands after every record already appended."""
+        """Re-read one chunk of queued extents; append it only where it differs
+        from what the journal already holds. Same thread as the ring, so the
+        chunk lands after every record already appended.
+
+        The bitmap marks every block written since boot (or since an
+        overflow), most of which the seed copy - or the journal - already has.
+        Appending them blind stored them twice: on 6 Oct tgt11's drain was
+        journaling GBs the seed had just copied. So compare, like resync: a
+        chunk the journal has moved on since the view was opened is taken
+        from the disk as is (the view is stale there)."""
+        if self.dview is None:
+            self.dview = {"view": J.PointView(self.root, tail=True), "touched": set()}
+        dv = self.dview
         off, n = self.work[0]
         k = min(n, CHUNK)
-        self._append_read(off, k)
+        span = range(off // CHUNK, (off + k - 1) // CHUNK + 1)
+        if any(c in dv["touched"] for c in span):
+            self._append_read(off, k)
+        else:
+            disk = self.dev.read_disk(off, k)
+            self.thr.account(len(disk))
+            self._append_diff(off, disk, dv["view"].read(off, k))
         self.work_done += k
         if k == n:
             self.work.pop(0)
         else:
             self.work[0] = (off + k, n - k)
         if not self.work:
+            dv["view"].close()
+            self.dview = None
             if os.path.exists(self.p("recovery.json")):
                 os.unlink(self.p("recovery.json"))
             log("re-read done: %d MiB" % (self.work_total >> 20))
@@ -325,6 +346,21 @@ class Daemon:
         data = self.dev.read_disk(off, n)
         self.thr.account(len(data))
         self.w.write(self.w.last_seq + 1, self.clock(), off, data)
+
+    def _append_diff(self, off, disk, have):
+        """Append only the DIFF_BLK runs of disk that differ from what the
+        journal holds (have), adjacent runs merged into one record."""
+        if disk == have:
+            return
+        run = None
+        for i in range(0, len(disk), DIFF_BLK):
+            if disk[i:i + DIFF_BLK] != have[i:i + DIFF_BLK]:
+                run = (run[0], i + DIFF_BLK) if run else (i, i + DIFF_BLK)
+            elif run:
+                self.w.write(self.w.last_seq + 1, self.clock(), off + run[0], disk[run[0]:run[1]])
+                run = None
+        if run:
+            self.w.write(self.w.last_seq + 1, self.clock(), off + run[0], disk[run[0]:min(run[1], len(disk))])
 
     def _start_resync(self, why):
         log("resync (%s): comparing the disk with the journal" % why)
@@ -340,8 +376,7 @@ class Daemon:
         else:
             disk = self.dev.read_disk(off, n)
             self.thr.account(len(disk))
-            if disk != rs["view"].read(off, n):
-                self.w.write(self.w.last_seq + 1, self.clock(), off, disk)
+            self._append_diff(off, disk, rs["view"].read(off, n))
         rs["pos"] = off + n
         if rs["pos"] >= self.size:
             rs["view"].close()
@@ -377,8 +412,11 @@ class Daemon:
         else:
             return
         self.records += 1
+        span = range(off // CHUNK, (off + max(r.len, 1) - 1) // CHUNK + 1)
         if self.resync is not None:
-            self.resync["touched"].update(range(off // CHUNK, (off + max(r.len, 1) - 1) // CHUNK + 1))
+            self.resync["touched"].update(span)
+        if self.dview is not None:
+            self.dview["touched"].update(span)
 
     # ------------------------------------------------------------- checkpoint
     def checkpoint(self, pending=b""):
