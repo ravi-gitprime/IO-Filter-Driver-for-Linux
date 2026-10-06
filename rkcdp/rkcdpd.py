@@ -247,7 +247,13 @@ class Daemon:
             self.kseq = st["seq_next"] - 1          # nothing in flight: all earlier seqs are gone
         base = self.p("base.raw")
         old = self.p("replica.raw")
-        seeded = (self.manifest.get("seeded") or {}).get("boot_id") == self.dev.boot_id
+        # fresh seed = seeded this boot AND no daemon has applied anything to it
+        # since (the old replica.raw daemon set base_end_seq and parked records
+        # in pending.bin; its bitmap is long cleared). Anything else is a
+        # migration: compare the whole disk instead of trusting the bitmap.
+        seeded = ((self.manifest.get("seeded") or {}).get("boot_id") == self.dev.boot_id
+                  and "base_end_seq" not in self.manifest
+                  and not os.path.exists(self.p("pending.bin")))
         if not os.path.exists(base) and os.path.exists(old) and seeded:
             self._adopt(old, drain=True)                     # fresh seed, this boot
         elif not os.path.exists(base) and os.path.exists(old):
