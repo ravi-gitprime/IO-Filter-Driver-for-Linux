@@ -77,9 +77,16 @@ def _fsync_dir(d):
 class Writer:
     """Append records. Not thread-safe: one writer per node (rkcdpd)."""
 
-    def __init__(self, node_dir, seg_bytes=SEG_BYTES):
+    def __init__(self, node_dir, seg_bytes=SEG_BYTES, seg_sec=None, clock=None):
+        """seg_sec: also roll a non-empty segment this often. The storage host
+        locks only closed segments, so this bounds how much of the journal is
+        ever unlocked (rkcdp-store)."""
+        import time as _t
         self.node_dir = node_dir
         self.seg_bytes = seg_bytes
+        self.seg_sec = seg_sec
+        self.clock = clock or _t.time
+        self.opened = 0.0
         os.makedirs(seg_dir(node_dir), exist_ok=True)
         self.fd = None
         self.size = 0
@@ -97,25 +104,48 @@ class Writer:
             if r[5] == segs[-1]:
                 good = r[6] + (r[4] if r[0] == W else 0)   # data_pos + payload
         if os.path.getsize(segs[-1]) > good:
-            os.truncate(segs[-1], good)
+            try:
+                os.truncate(segs[-1], good)
+            except PermissionError:
+                pass                        # locked by the store; readers stop at a torn end
 
     def _open(self, seq):
         if self.fd is not None:
             os.fsync(self.fd)
             os.close(self.fd)
-        p = os.path.join(seg_dir(self.node_dir), "seg-%020d.jnl" % seq)
-        self.fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
-        self.size = os.fstat(self.fd).st_size
+        # always a NEW file (O_EXCL): never append to something already there -
+        # a planted file under the next name would swallow our records
+        base = os.path.join(seg_dir(self.node_dir), "seg-%020d" % seq)
+        for k in range(1000):
+            p = base + (".jnl" if k == 0 else "-%d.jnl" % k)
+            try:
+                self.fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_APPEND, 0o644)
+                break
+            except FileExistsError:
+                continue
+        else:
+            raise JournalError("cannot create a segment for seq %d" % seq)
+        self.size = 0
+        self.opened = self.clock()
         _fsync_dir(seg_dir(self.node_dir))
 
     def _append(self, rtype, seq, t, off, data, length=None):
         if seq <= self.last_seq:
             raise JournalError("seq %d not after %d" % (seq, self.last_seq))
-        if self.fd is None or self.size >= self.seg_bytes:
+        if (self.fd is None or self.size >= self.seg_bytes or
+                (self.seg_sec and self.size and self.clock() - self.opened >= self.seg_sec)):
             self._open(seq)
         ln = len(data) if length is None else length
         hdr = HDR.pack(MAGIC, rtype, seq, t, off, ln, zlib.crc32(data))
-        os.write(self.fd, hdr + data)
+        try:
+            os.write(self.fd, hdr + data)
+        except PermissionError:
+            # the storage host locked our open segment (something newer
+            # appeared in the journal dir): carry on in a fresh one
+            os.close(self.fd)
+            self.fd = None
+            self._open(seq)
+            os.write(self.fd, hdr + data)
         self.size += HDR.size + len(data)
         self.last_seq = seq
 
@@ -142,19 +172,29 @@ class Writer:
 
 
 # ------------------------------------------------------------------ reader
-def iter_records(node_dir, with_data=False):
+def iter_records(node_dir, with_data=False, warn=None):
     """Yield (rtype, seq, time, offset, length, path, data_pos[, data]) in seq order.
-    A torn tail on the LAST segment ends iteration; damage anywhere else raises."""
+    A torn tail on the LAST segment ends iteration. A segment that is not one
+    of ours - its name does not match its first record, or it does not
+    continue the sequence - is skipped (warn(msg) is called): a compromised
+    node can add files to the journal but must not be able to make the real
+    ones unreadable. Damage inside a genuine segment still raises."""
     segs = segments(node_dir)
+    prev = -1
     for i, p in enumerate(segs):
         last = i == len(segs) - 1
+        try:
+            named = int(os.path.basename(p)[4:24])
+        except ValueError:
+            named = -1
+        n = 0
+        bad = None
         with open(p, "rb") as f:
             pos = 0
             while True:
                 hdr = f.read(HDR.size)
                 if not hdr:
                     break
-                bad = None
                 if len(hdr) < HDR.size:
                     bad = "short header"
                 else:
@@ -168,13 +208,25 @@ def iter_records(node_dir, with_data=False):
                             bad = "short data"
                         elif zlib.crc32(data) != crc:
                             bad = "crc mismatch"
+                        elif n == 0 and seq != named:
+                            bad = "first seq %d does not match name" % seq
+                        elif seq <= prev:
+                            bad = "seq %d does not follow %d" % (seq, prev)
                 if bad:
-                    if last:
-                        return            # torn tail: the writer died mid-append
-                    raise JournalError("%s at %s+%d" % (bad, p, pos))
+                    break
                 rec = (rtype, seq, t, off, ln, p, pos + HDR.size)
                 yield rec + (data,) if with_data else rec
+                n += 1
+                prev = seq
                 pos += HDR.size + dlen
+        if bad in ("short header", "short data"):
+            bad = None                      # torn end: a crash mid-append, then a roll
+        if bad and n == 0:
+            if warn:
+                warn("skipping %s: %s" % (os.path.basename(p), bad))
+            continue                        # foreign or empty-garbage segment
+        if bad and not last:
+            raise JournalError("%s at %s+%d" % (bad, p, pos))
 
 
 def last_seq(node_dir):

@@ -1,0 +1,12 @@
+[Unit]
+Description=rkcdp-store - lock manager recovery points against the managers themselves
+After=local-fs.target nfs-server.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 -I /opt/rkcdp-store/rkcdp-store.py run --root /repo/_kvmdr/rkcdp --window 86400
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

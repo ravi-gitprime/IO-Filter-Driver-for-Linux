@@ -275,7 +275,8 @@ class Daemon:
             log("seed adopted (boot %s); draining changes since boot" % self.dev.boot_id[:8])
 
     def _open_writer(self):
-        self.w = J.Writer(self.root)
+        # roll every 30 s: the storage host locks every segment but the open one
+        self.w = J.Writer(self.root, seg_sec=float(self.conf.get("segment_sec") or 30), clock=self.clock)
         self.points = J.checkpoints(self.root)
 
     # ------------------------------------------------------------- re-read work
@@ -479,7 +480,11 @@ class Daemon:
         if self.folded_to is not None:
             f, self.folded_to = self.folded_to, None
             self.points = [p for p in self.points if p[0] >= f]
-        if now - self.last_retain >= 60 and not (self.retainer and self.retainer.is_alive()):
+        if now - self.last_retain >= 60 and self._store_guards(now):
+            self.last_retain = now                  # rkcdp-store folds; just track the oldest point
+            f = J.read_meta(self.root)["folded_seq"]
+            self.points = [p for p in self.points if p[0] >= f]
+        elif now - self.last_retain >= 60 and not (self.retainer and self.retainer.is_alive()):
             self.last_retain = now
             self.retainer = threading.Thread(target=self._retain, args=(now,), daemon=True)
             self.retainer.start()
@@ -487,6 +492,13 @@ class Daemon:
             self.last_status = now
             self.write_status()
         return pending
+
+    def _store_guards(self, now):
+        """True while rkcdp-store on the storage host owns locking + retention
+        (it writes store.json every few seconds). This node then never folds:
+        it could not anyway, the base and closed segments are immutable."""
+        st = load_json(self.p("store.json")) or {}
+        return bool(st.get("locked")) and now - float(st.get("time") or 0) < 120
 
     def _retain(self, now):
         """Fold points older than the window into base.raw. Own thread: a long
