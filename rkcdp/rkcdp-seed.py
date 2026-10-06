@@ -233,20 +233,32 @@ def main():
         #    one (no status update for 5 min) or a failure state ends this
         st_path = os.path.join(nd, "status.json")
         last_pct, last_log = None, 0.0
+        t_seed = time.time()
+        seen_live = False
         while True:
             st = load_json(st_path, {}) or {}
-            state = st.get("state")
+            # only a status written after the seed counts: a leftover one from
+            # an earlier run could say CDP (false "protected") or be old (false
+            # "rkcdpd died")
+            fresh = float(st.get("time") or 0) > t_seed
+            age = time.time() - float(st.get("time") or 0)
+            state = st.get("state") if fresh else None
+            if fresh:
+                seen_live = True
             if state == "CDP":
                 progress("done", 100, "protected")
                 return 0
-            age = time.time() - float(st.get("time") or 0)
-            if st and age > 300:
+            if seen_live and age > 300:
                 raise RuntimeError("rkcdpd stopped updating status (%d s ago)" % age)
-            if state not in ("WAITING", "CDP", None):   # RECOVERING is the drain itself
+            if not fresh or age > 10:
+                if time.time() - last_log >= 30:
+                    progress("drain", None, "rkcdpd is not running - start it: systemctl enable --now rkcdpd")
+                    last_log = time.time()
+            elif state not in ("WAITING", None):   # RECOVERING / RESYNC is the drain itself
                 done, tot = st.get("recovery_done"), st.get("recovery_total")
                 pct = int(done * 100 / tot) if done is not None and tot else None
                 if pct != last_pct or time.time() - last_log >= 30:
-                    progress("drain", pct, "rkcdpd state %s%s" % (state, " %d%%" % pct if pct is not None else ""))
+                    progress("drain", pct, "rkcdpd %s%s" % (state.lower(), " %d%%" % pct if pct is not None else ""))
                     last_pct, last_log = pct, time.time()
             time.sleep(2)
     except Exception as e:

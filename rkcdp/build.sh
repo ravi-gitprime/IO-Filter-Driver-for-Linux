@@ -8,16 +8,17 @@ cd "$(dirname "$0")"
 KO=${KO:-../dm-cdp.ko}
 [ -f "$KO" ] || { echo "dm-cdp.ko not found at $KO (run make in the repo root)"; exit 1; }
 mkdir -p dist
-for prog in rkcdpd rkcdp-rebuild rkcdp-seed; do
+for prog in rkcdpd rkcdp-rebuild rkcdp-seed rkcdp-pit; do
     echo "== $prog"
     rm -rf "dist/$prog.dist"
     ionice -c3 nice -n19 python3 -m nuitka --standalone --output-dir=dist --output-filename=$prog \
-        --include-module=dmcdp --assume-yes-for-downloads --remove-output "$prog.py"
+        --include-module=dmcdp --include-module=rkjournal --include-module=rkpit \
+        --assume-yes-for-downloads --remove-output "$prog.py"
 done
 echo "== assets"
 rm -rf assets && mkdir -p assets
 cp "$KO" assets/dm-cdp.ko
-cp -a dist/rkcdpd.dist dist/rkcdp-rebuild.dist dist/rkcdp-seed.dist assets/
+cp -a dist/rkcdpd.dist dist/rkcdp-rebuild.dist dist/rkcdp-seed.dist dist/rkcdp-pit.dist assets/
 cp systemd/rkcdpd.service assets/
 cp initramfs/hook initramfs/local-top udev/99-rkcdp.rules assets/
 echo "== rkcdp-setup"

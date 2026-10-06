@@ -34,7 +34,7 @@ FILES = [
 ]
 # Nuitka standalone programs: assets/<p>.dist -> /opt/rkcdp/<p>.dist,
 # /opt/rkcdp/<p> is a symlink to <p>.dist/<p> (callers keep using /opt/rkcdp/<p>).
-PROGS = ["rkcdpd", "rkcdp-rebuild", "rkcdp-seed"]
+PROGS = ["rkcdpd", "rkcdp-rebuild", "rkcdp-seed", "rkcdp-pit"]
 OPT = "/opt/rkcdp"
 CONF_DIR = "/etc/rkcdp"
 CONF = f"{CONF_DIR}/rkcdp.conf"

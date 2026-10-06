@@ -3,8 +3,7 @@ client): every byte must match the point, and writes must be refused."""
 import os, random, subprocess, sys, tempfile, threading, importlib.util
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 import rkjournal as J
-spec = importlib.util.spec_from_file_location("pit", os.path.join(os.path.dirname(__file__), "..", "rkcdp-pit.py"))
-pit = importlib.util.module_from_spec(spec); spec.loader.exec_module(pit)
+import rkpit as pit
 
 SIZE = 24 << 20
 tmp = tempfile.mkdtemp(); node = os.path.join(tmp, "tgt11"); os.makedirs(node)
