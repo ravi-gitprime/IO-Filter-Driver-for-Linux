@@ -271,3 +271,65 @@ if __name__ == "__main__":
     for seed in range(3):
         sb, du, dr = drain_covers_only_the_copy(seed)
         print("ok seed-drain seed=%d since-boot=%dK during-copy=%dK drained=%dK" % (seed, sb >> 10, du >> 10, dr >> 10))
+
+
+def ring_backlog_not_journaled(seed, ring_cap):
+    """12 Oct: rkcdpd was stopped before a reseed; the ring kept every write
+    since then and rkcdpd journaled the whole backlog (555 MB) on start, though
+    the copy already had it. rkcdp-seed now empties the ring at the frozen
+    instant it clears the bitmap: the journal starts at the copy."""
+    import importlib.util
+    spec = importlib.util.spec_from_file_location(
+        "rkseed", os.path.join(os.path.dirname(__file__), "..", "rkcdp-seed.py"))
+    S = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(S)
+
+    rnd = random.Random(seed)
+    tmp = tempfile.mkdtemp()
+    conf = {"journal": tmp, "node": "n1", "device": None, "base_copy_mbps": 0,
+            "checkpoint_sec": 3, "window_sec": 10 ** 9, "freeze_cap_sec": 1}
+    root = os.path.join(tmp, "n1")
+    os.makedirs(root)
+    dev = FakeDev(rnd, ring_cap=ring_cap)
+    workload(dev, rnd, 600)                         # rkcdpd stopped: all of this waits in the ring
+    backlog = sum(len(r) for r in dev.inflight) + len(dev.ring)
+
+    def clear():
+        dev.bitmap.clear()
+        return S.empty_ring(dev.read_ring)          # frozen: read_ring delivers everything
+    S.clear_bitmap_quiesced(dev.freeze, clear, dev.thaw)
+    assert not dev.inflight and not dev.ring
+    w0 = dev.seq
+    rep = bytearray(SIZE)
+    written = 0
+    for off in range(0, SIZE, 1 << 20):
+        rep[off:off + (1 << 20)] = dev.disk[off:off + (1 << 20)]
+        before = sum(len(r) for r in dev.inflight)
+        workload(dev, rnd, 2)
+        written += sum(len(r) for r in dev.inflight) - before
+    open(os.path.join(root, "replica.raw"), "wb").write(rep)
+    json.dump({"seeded": {"boot_id": dev.boot_id, "time": 1}}, open(os.path.join(root, "manifest.json"), "w"))
+    d = rkcdpd.Daemon(conf, dev, clock=Clock())
+    d.start()
+    snaps, pending = {}, b""
+    pending = run_until_quiet(d, dev, snaps, pending, 200)
+    assert not d.work and d.points, "drain did not finish"
+    jbytes = sum(os.path.getsize(p) for p in J.segments(root))
+    for _ in range(40):                             # keep going: points stay exact
+        workload(dev, rnd, rnd.randint(0, 10))
+        pending = run_until_quiet(d, dev, snaps, pending, 3)
+    run_until_quiet(d, dev, snaps, pending, 60)
+    verify(root, snaps)
+    # journal at protected = the copy window (ring records + drained chunks of
+    # the same writes), never the backlog from before the copy
+    assert jbytes <= 2 * written + (1 << 20), "journal %d for %d written during copy" % (jbytes, written)
+    assert jbytes < backlog / 2, "journal %d ~ backlog %d" % (jbytes, backlog)
+    return backlog, written, jbytes
+
+
+if __name__ == "__main__":
+    for seed in range(3):
+        for cap in (64 << 20, 1 << 20):
+            bl, wr, jb = ring_backlog_not_journaled(seed, cap)
+            print("ok backlog seed=%d ring=%dK backlog=%dK during-copy=%dK journal=%dK"
+                  % (seed, cap >> 10, bl >> 10, wr >> 10, jb >> 10))

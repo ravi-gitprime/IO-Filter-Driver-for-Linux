@@ -15,10 +15,12 @@ Runs on the manager itself (pairing stage seed_mgr_replica, or by hand):
   4. write manifest.seeded = {boot_id, time}; rkcdpd sees it, drains the
      changes made during the copy from the kernel bitmap, and reports CDP
 
-The bitmap is cleared just before the copy starts (with / frozen, so no write
-is in flight), so the drain covers only what changed while the copy ran -
-not everything since boot. On 12 Oct tgt11, up for days, drained ~30% of its
-disk: every block it had written since boot, though the copy already had them.
+The bitmap is cleared and the ring emptied just before the copy starts (with /
+frozen, so no write is in flight), so the journal starts at the copy: the drain
+covers only what changed while it ran, and no write from before it is
+journaled. On 12 Oct tgt11, up for days, drained ~30% of its disk (every block
+written since boot), and a later seed journaled 555 MB of ring backlog - every
+write since rkcdpd last stopped - though the copy already had all of it.
 
 Progress goes to <node>/seed.json (phase, percent, bytes, rate).
 
@@ -111,16 +113,31 @@ def cdp_char_dev(dm_name):
 
 
 def clear_bitmap_quiesced(freeze, clear, thaw):
-    """Clear the dirty bitmap with nothing in flight. dm-cdp marks a chunk when
-    a write is SUBMITTED; clearing while one is in flight would drop its mark
-    though its data may not be on disk yet for the copy to read. A frozen
-    filesystem has no writes in flight, and every write after the thaw is
-    marked after the clear."""
+    """Clear the dirty bitmap and empty the ring with nothing in flight.
+    dm-cdp marks a chunk when a write is SUBMITTED; clearing while one is in
+    flight would drop its mark though its data may not be on disk yet for the
+    copy to read. A frozen filesystem has no writes in flight, so every record
+    in the ring is complete and older than the copy, and every write after the
+    thaw is marked and recorded after the clear."""
     freeze()
     try:
         clear()
     finally:
         thaw()
+
+
+def empty_ring(read):
+    """Read and discard the ring until it is empty. Returns bytes discarded."""
+    n = 0
+    while True:
+        try:
+            b = read()
+        except BlockingIOError:
+            break
+        if not b:
+            break
+        n += len(b)
+    return n
 
 
 def reset_bitmap(dm_name):
@@ -135,6 +152,9 @@ def reset_bitmap(dm_name):
         fd = os.open(dev, os.O_RDONLY | os.O_NONBLOCK)
         try:
             fcntl.ioctl(fd, 0xCD03)             # DM_CDP_IOC_BITMAP_CLEAR
+            n = empty_ring(lambda: os.read(fd, 16 << 20))
+            if n:
+                log("discarded %d MiB of ring backlog written before the copy" % (n >> 20))
         finally:
             os.close(fd)
 
@@ -215,6 +235,10 @@ def main():
         if "ok" not in r.stdout:
             raise RuntimeError("host %s cannot see %s (replication share not mounted there)" % (host, journal))
         progress("locate", 0, "VM %d on %s, disk %s" % (vmid, host, vol), host=host, vmid=vmid, disk=disk)
+
+        if os.path.exists(os.path.join(nd, "base.raw")):
+            raise RuntimeError("%s already holds a journal (base.raw): release it on the storage "
+                               "host and remove the directory before seeding again" % nd)
 
         # 2. replica.raw on the host, in place, chunked and resumable:
         #    64 MiB chunks, one ssh session; the host prints each finished
