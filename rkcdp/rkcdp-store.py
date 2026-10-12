@@ -25,6 +25,7 @@ So for each <node>/:
                          last half-minute is ever unlocked)
   base.raw          +i   the oldest point
   base.meta         +i
+  fold.stage        +i   only while a fold is unfinished (a crash mid-fold)
 A node - or ransomware with root on both managers - can stop writing, or
 add junk, but cannot erase or alter any point older than the open segment.
 
@@ -112,7 +113,7 @@ def lock_node(d):
     segs = J.segments(d)
     for p in segs[:-1]:                      # the newest is rkcdpd's open segment
         n += set_flag(p, FS_IMMUTABLE_FL, True)
-    for name in ("base.raw", "base.meta"):
+    for name in ("base.raw", "base.meta", J.STAGE):
         p = os.path.join(d, name)
         if os.path.exists(p):
             n += set_flag(p, FS_IMMUTABLE_FL, True)
@@ -140,6 +141,9 @@ def fold_locked(d, window_sec, now):
         set_flag(base, FS_IMMUTABLE_FL, False)
         if os.path.exists(bmeta):
             set_flag(bmeta, FS_IMMUTABLE_FL, False)
+        stage = os.path.join(d, J.STAGE)
+        if os.path.exists(stage):
+            set_flag(stage, FS_IMMUTABLE_FL, False)     # finishing a crashed fold
         set_flag(jd, FS_APPEND_FL, False)
         for p in drop:
             set_flag(p, FS_IMMUTABLE_FL, False)
@@ -194,7 +198,7 @@ def check(root):
         open_ = [p for p in segs[:-1] if not get_flags(p) & FS_IMMUTABLE_FL]
         if open_:
             issues.append("%d closed segment(s) not immutable" % len(open_))
-        for name in ("base.raw", "base.meta"):
+        for name in ("base.raw", "base.meta", J.STAGE):
             p = os.path.join(d, name)
             if os.path.exists(p) and not get_flags(p) & FS_IMMUTABLE_FL:
                 issues.append("%s not immutable" % name)
@@ -212,7 +216,7 @@ def release(root, node):
     set_flag(J.seg_dir(d), FS_APPEND_FL, False)
     for p in J.segments(d):
         set_flag(p, FS_IMMUTABLE_FL, False)
-    for name in ("base.raw", "base.meta"):
+    for name in ("base.raw", "base.meta", J.STAGE):
         p = os.path.join(d, name)
         if os.path.exists(p):
             set_flag(p, FS_IMMUTABLE_FL, False)

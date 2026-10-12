@@ -88,7 +88,7 @@ def test_mid_segment_damage_still_raises():
     target = None
     for rt, _q, _t, _o, ln, path, dpos in J.iter_records(d):
         seen[path] = seen.get(path, 0) + 1
-        if rt == J.W and ln and seen[path] > 1 and path != segs[-1]:
+        if rt in (J.W, J.D) and ln and seen[path] > 1 and path != segs[-1]:
             target = (path, dpos)                       # a later record in a closed segment
             break
     p, dpos = target

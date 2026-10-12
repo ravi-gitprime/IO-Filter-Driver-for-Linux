@@ -81,5 +81,27 @@ print("store folded to seq %d, relocked; %d points left, all exact" % (target, l
 J.lease(node, "test", clk.t)
 assert S.fold_locked(node, window_sec=1, now=clk.t) is None, "folded under a lease"
 print("lease blocks fold")
+
+# a fold that crashes half way: the stage stays locked against the node, and
+# the store finishes the same fold later (deltas must not be applied twice)
+clk.t += J.LEASE_SEC + 1
+work(150)
+S.run(root, window_sec=10 ** 9, once=True, clock=clk)
+real_fold = J.fold
+J.fold = lambda d, t, progress=None: real_fold(d, t, _stop="base")
+target = S.fold_locked(node, window_sec=60, now=clk.t)
+J.fold = real_fold
+stage = os.path.join(node, J.STAGE)
+assert os.path.exists(stage) and J.read_meta(node).get("folding_to") == target
+assert S.check(root) == 0, "not relocked after a crashed fold"
+assert denied(lambda: open(stage, "r+b").write(b"X")), "overwrote the fold stage"
+assert denied(lambda: os.remove(stage)), "deleted the fold stage"
+verify()
+t2 = S.fold_locked(node, window_sec=60, now=clk.t)
+assert t2 == target and not os.path.exists(stage), "store did not finish the fold"
+assert S.check(root) == 0
+pts = verify()
+assert pts[0][0] == target
+print("crashed fold: stage locked, store finished it; %d points, all exact" % len(pts))
 S.release(root, "tgt11"); w.close(); shutil.rmtree(root)
 print("ok")

@@ -11,6 +11,17 @@ Record = 40-byte header + data:
   type W (1): a write of `length` bytes at `offset`; crc covers the data.
   type C (2): a checkpoint - the filesystem was frozen at `time`; recoverable.
   type Z (3): `length` bytes at `offset` became zero (discard / write-zeroes); no data.
+  type D (4): a write, stored compactly; `length` is the stored payload size,
+              the crc covers it. Payload: DHDR (logical length, n units), n DUNIT
+              (kind, start relative to offset, length, stored length), then
+              the n blobs. A unit is literal (raw or zlib) or XOR (zlib of the
+              XOR with the bytes' previous content in the journal).
+
+Why D: a block device only ever sees whole pages, and an idle Linux node
+rewrites the same few pages (journald's index and header, Postgres WAL pages)
+every few seconds, changing a handful of bytes each time. On 12 Oct tgt11
+journaled 385 MB of which only 59 MB were distinct pages; as compressed XOR
+against each page's previous version the same writes are 17 MB.
 
 Point T (a checkpoint seq) = base.raw + every W with folded_seq < seq <= T,
 applied in seq order. Nothing is ever rewritten: fold applies old records into
@@ -22,12 +33,25 @@ import json
 import os
 import struct
 import zlib
+from collections import OrderedDict
 
 MAGIC = b"RKJ1"
 HDR = struct.Struct("<4sB3xQdQII")
-W, C, Z = 1, 2, 3
+W, C, Z, D = 1, 2, 3, 4
+DATA_TYPES = (W, D)                # records followed by a payload
 SEG_BYTES = 256 << 20
 BLOCK = 4 << 20
+PAGE = 4096
+DHDR = struct.Struct("<II")         # logical length, number of units
+DUNIT = struct.Struct("<BIII")      # kind, start (relative to offset), length, stored length
+U_RAW, U_ZLIB, U_XOR = 0, 1, 2
+CACHE_PAGES = 8192                  # writer: last version of up to this many pages (32 MiB)
+MAX_CHAIN = 64                      # writer: a full page is stored whole after this many XORs
+STAGE = "fold.stage"
+
+
+def _xor(a, b):
+    return (int.from_bytes(a, "little") ^ int.from_bytes(b, "little")).to_bytes(len(a), "little")
 
 
 class JournalError(Exception):
@@ -77,10 +101,13 @@ def _fsync_dir(d):
 class Writer:
     """Append records. Not thread-safe: one writer per node (rkcdpd)."""
 
-    def __init__(self, node_dir, seg_bytes=SEG_BYTES, seg_sec=None, clock=None):
+    def __init__(self, node_dir, seg_bytes=SEG_BYTES, seg_sec=None, clock=None,
+                 delta=True, cache_pages=CACHE_PAGES, max_chain=MAX_CHAIN):
         """seg_sec: also roll a non-empty segment this often. The storage host
         locks only closed segments, so this bounds how much of the journal is
-        ever unlocked (rkcdp-store)."""
+        ever unlocked (rkcdp-store).
+        delta: store writes as D records (compressed, XOR against the page's
+        previous version when it is cached); False = plain W records."""
         import time as _t
         self.node_dir = node_dir
         self.seg_bytes = seg_bytes
@@ -90,6 +117,12 @@ class Writer:
         os.makedirs(seg_dir(node_dir), exist_ok=True)
         self.fd = None
         self.size = 0
+        self.delta = delta
+        self.cache_pages = cache_pages
+        self.max_chain = max_chain
+        # page -> [bytearray(PAGE) = its content at the journal's tail,
+        #          XORs stored since it was last stored whole]
+        self.pages = OrderedDict()
         self._cut_torn_tail()
         self.last_seq = last_seq(node_dir)
 
@@ -150,10 +183,88 @@ class Writer:
         self.last_seq = seq
 
     def write(self, seq, t, offset, data):
-        self._append(W, seq, t, offset, bytes(data))
+        data = bytes(data)
+        if not self.delta or not data:
+            self._append(W, seq, t, offset, data)
+            return
+        payload, updates = self._encode(offset, data)
+        self._append(D, seq, t, offset, payload)
+        self._remember(updates)
+
+    def _encode(self, offset, data):
+        """Split the write into page slices; a slice of a cached page is an
+        XOR against its cached content (unless a full page whose chain is long:
+        then it is stored whole, so readers never walk a long chain). Adjacent
+        slices of the same kind form one unit."""
+        end = offset + len(data)
+        slices = []                         # [kind, start, end]
+        updates = []                        # (page, lo, hi, kind, full)
+        pos = offset
+        while pos < end:
+            p = pos // PAGE
+            ps = p * PAGE
+            pe = min(ps + PAGE, end)
+            full = pos == ps and pe == ps + PAGE
+            c = self.pages.get(p)
+            kind = "X" if c is not None and (not full or c[1] < self.max_chain) else "L"
+            if slices and slices[-1][0] == kind:
+                slices[-1][2] = pe
+            else:
+                slices.append([kind, pos, pe])
+            updates.append((p, pos - ps, pe - ps, kind, full, data[pos - offset:pe - offset]))
+            pos = pe
+        table, blobs = [], []
+        for kind, a, b in slices:
+            raw = data[a - offset:b - offset]
+            if kind == "X":
+                prev = bytearray()
+                q = a
+                while q < b:
+                    p = q // PAGE
+                    hi = min(b, (p + 1) * PAGE)
+                    prev += self.pages[p][0][q - p * PAGE:hi - p * PAGE]
+                    q = hi
+                blob, k = zlib.compress(_xor(raw, bytes(prev)), 1), U_XOR
+            else:
+                z = zlib.compress(raw, 1)
+                blob, k = (z, U_ZLIB) if len(z) < len(raw) else (raw, U_RAW)
+            table.append(DUNIT.pack(k, a - offset, b - a, len(blob)))
+            blobs.append(blob)
+        return DHDR.pack(len(data), len(table)) + b"".join(table) + b"".join(blobs), updates
+
+    def _remember(self, updates):
+        for p, lo, hi, kind, full, new in updates:
+            c = self.pages.get(p)
+            if full:
+                if c is None:
+                    c = self.pages[p] = [bytearray(new), 0]
+                else:
+                    c[0][:] = new
+                    c[1] = 0 if kind == "L" else c[1] + 1
+            elif c is not None:
+                c[0][lo:hi] = new
+                if kind == "X":
+                    c[1] += 1
+            if c is not None:
+                self.pages.move_to_end(p)
+        while len(self.pages) > self.cache_pages:
+            self.pages.popitem(last=False)
 
     def zero(self, seq, t, offset, length):
         self._append(Z, seq, t, offset, b"", length)
+        if not self.pages or not length:
+            return
+        end = offset + length
+        p0, p1 = offset // PAGE, (end - 1) // PAGE
+        keys = ([p for p in self.pages if p0 <= p <= p1] if p1 - p0 > len(self.pages)
+                else [p for p in range(p0, p1 + 1) if p in self.pages])
+        for p in keys:
+            ps = p * PAGE
+            lo, hi = max(offset, ps) - ps, min(end, ps + PAGE) - ps
+            c = self.pages[p]
+            c[0][lo:hi] = bytes(hi - lo)
+            if lo == 0 and hi == PAGE:
+                c[1] = 0
 
     def checkpoint(self, seq, t):
         """Call while the filesystem is frozen and every write before it is appended."""
@@ -199,10 +310,10 @@ def iter_records(node_dir, with_data=False, warn=None):
                     bad = "short header"
                 else:
                     magic, rtype, seq, t, off, ln, crc = HDR.unpack(hdr)
-                    if magic != MAGIC or rtype not in (W, C, Z):
+                    if magic != MAGIC or rtype not in (W, C, Z, D):
                         bad = "bad header"
                     else:
-                        dlen = ln if rtype == W else 0
+                        dlen = ln if rtype in DATA_TYPES else 0
                         data = f.read(dlen)
                         if len(data) < dlen:
                             bad = "short data"
@@ -264,10 +375,10 @@ def _seg_summary(p):
                 bad = "short header"
             else:
                 magic, rtype, seq, t, off, ln, crc = HDR.unpack(hdr)
-                if magic != MAGIC or rtype not in (W, C, Z):
+                if magic != MAGIC or rtype not in (W, C, Z, D):
                     bad = "bad header"
                 else:
-                    dlen = ln if rtype == W else 0
+                    dlen = ln if rtype in DATA_TYPES else 0
                     data = f.read(dlen)
                     if len(data) < dlen:
                         bad = "short data"
@@ -342,52 +453,163 @@ def checkpoints(node_dir):
 
 
 # ------------------------------------------------------------------ point view
+KL, KC, KO = "L", "C", "O"          # literal raw / literal zlib / zeros
+
+
 class ExtentMap:
-    """[start, end) -> (path, file_pos of start); later inserts win.
+    """[start, end) -> payload; later inserts win. payload =
+    (kind, path, file pos, stored length, start of the unit on disk, seq).
     Bucketed by 1 MiB so an insert only touches the few extents in its own
     buckets: 264k random writes index in ~2.7 s instead of ~7.8 s."""
     B = 1 << 20
 
     def __init__(self):
-        self.buckets = {}           # bucket -> sorted [(start, end, path, pos)]
+        self.buckets = {}           # bucket -> sorted [(start, end, payload)]
         self.n = 0
 
-    def insert(self, start, end, path, pos):
+    def insert(self, start, end, pl):
         b0, b1 = start // self.B, (end - 1) // self.B
         for b in range(b0, b1 + 1):
             s, e = max(start, b * self.B), min(end, (b + 1) * self.B)
-            q = None if path is None else pos + (s - start)
             old = self.buckets.get(b, [])
             new = []
-            for (os_, oe, op, oq) in old:
+            for (os_, oe, opl) in old:
                 if oe <= s or os_ >= e:
-                    new.append((os_, oe, op, oq))
+                    new.append((os_, oe, opl))
                     continue
                 if os_ < s:
-                    new.append((os_, s, op, oq))
+                    new.append((os_, s, opl))
                 if oe > e:
-                    new.append((e, oe, op, None if op is None else oq + (e - os_)))
-            new.append((s, e, path, q))
-            new.sort()
+                    new.append((e, oe, opl))
+            new.append((s, e, pl))
+            new.sort(key=lambda x: x[0])
             self.n += len(new) - len(old)
             self.buckets[b] = new
 
     def covering(self, off, ln):
         end = off + ln
         for b in range(off // self.B, (end - 1) // self.B + 1):
-            for s, e, p, q in self.buckets.get(b, ()):
+            for s, e, pl in self.buckets.get(b, ()):
                 if s < end and e > off:
-                    yield s, e, p, q
+                    yield s, e, pl
+
+    def items(self):
+        for b in sorted(self.buckets):
+            yield from self.buckets[b]
 
     def paths(self):
-        return {p for lst in self.buckets.values() for _, _, p, _ in lst if p is not None}
+        return {pl[1] for lst in self.buckets.values() for _, _, pl in lst if pl[1] is not None}
 
     def __len__(self):
         return self.n
 
 
+class PageIndex:
+    """Every write with lo_seq < seq <= hi_seq. Literal and zero data as
+    ranges (latest wins); XOR units per page, in order, kept only for pages
+    whose latest whole-page literal is older (a whole-page literal makes the
+    earlier XORs irrelevant). XOR units with seq <= x_after are left out
+    (their pages come from the fold stage)."""
+
+    def __init__(self, node_dir, lo_seq, hi_seq, x_after=0):
+        self.ext = ExtentMap()
+        self.x = {}                 # page -> [(seq, start, end, path, pos, stored)]
+        for rtype, rseq, _t, off, ln, path, pos, data in iter_records(node_dir, with_data=True):
+            if rseq > hi_seq:
+                break
+            if rseq <= lo_seq or not ln:
+                continue
+            if rtype == W:
+                self._lit(off, off + ln, (KL, path, pos, ln, off, rseq))
+            elif rtype == Z:
+                self._lit(off, off + ln, (KO, None, 0, 0, off, rseq))
+            elif rtype == D:
+                self._delta(off, rseq, path, pos, data, x_after)
+
+    def _lit(self, s, e, pl):
+        self.ext.insert(s, e, pl)
+        p0, p1 = (s + PAGE - 1) // PAGE, e // PAGE      # pages wholly inside
+        if p1 > p0 and self.x:
+            if p1 - p0 > len(self.x):
+                for p in [k for k in self.x if p0 <= k < p1]:
+                    del self.x[p]
+            else:
+                for p in range(p0, p1):
+                    self.x.pop(p, None)
+
+    def _delta(self, off, rseq, path, pos, data, x_after):
+        if len(data) < DHDR.size:
+            raise JournalError("D record %d: short payload" % rseq)
+        ln, nu = DHDR.unpack_from(data, 0)
+        q = DHDR.size + nu * DUNIT.size
+        bp = pos + q
+        for i in range(nu):
+            k, rs, rl, sl = DUNIT.unpack_from(data, DHDR.size + i * DUNIT.size)
+            if rs + rl > ln or q + sl > len(data) or not rl:
+                raise JournalError("D record %d: bad unit %d" % (rseq, i))
+            s, e = off + rs, off + rs + rl
+            if k == U_RAW:
+                self._lit(s, e, (KL, path, bp, sl, s, rseq))
+            elif k == U_ZLIB:
+                self._lit(s, e, (KC, path, bp, sl, s, rseq))
+            elif k == U_XOR:
+                if rseq > x_after:
+                    u = (rseq, s, e, path, bp, sl)
+                    for p in range(s // PAGE, (e - 1) // PAGE + 1):
+                        self.x.setdefault(p, []).append(u)
+            else:
+                raise JournalError("D record %d: unit kind %d" % (rseq, k))
+            q += sl
+            bp += sl
+        if q != len(data):
+            raise JournalError("D record %d: payload size" % rseq)
+
+    def paths(self):
+        return self.ext.paths() | {u[3] for lst in self.x.values() for u in lst}
+
+    def __len__(self):
+        return len(self.ext) + len(self.x)
+
+
+def _write_stage(node_dir, upto, pages):
+    """pages: {page: bytes}. Atomic: a crash leaves no stage or a whole one."""
+    p = os.path.join(node_dir, STAGE)
+    tmp = p + ".tmp"
+    body = bytearray(struct.pack("<8sQQ", b"RKSTAGE1", upto, len(pages)))
+    for pg in sorted(pages):
+        body += struct.pack("<QI", pg, len(pages[pg])) + pages[pg]
+    body += struct.pack("<I", zlib.crc32(body))
+    with open(tmp, "wb") as f:
+        f.write(body)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, p)
+    _fsync_dir(node_dir)
+
+
+def _read_stage(node_dir, upto):
+    try:
+        with open(os.path.join(node_dir, STAGE), "rb") as f:
+            body = f.read()
+    except FileNotFoundError:
+        raise JournalError("fold to %d is pending but %s is missing" % (upto, STAGE))
+    if len(body) < 28 or struct.unpack("<I", body[-4:])[0] != zlib.crc32(body[:-4]):
+        raise JournalError("%s is damaged" % STAGE)
+    magic, s_upto, n = struct.unpack_from("<8sQQ", body, 0)
+    if magic != b"RKSTAGE1" or s_upto != upto:
+        raise JournalError("%s is for seq %d, not %d" % (STAGE, s_upto, upto))
+    pages, q = {}, 24
+    for _ in range(n):
+        pg, ln = struct.unpack_from("<QI", body, q)
+        q += 12
+        pages[pg] = bytes(body[q:q + ln])
+        q += ln
+    return pages
+
+
 class PointView:
     """Read-only view of the disk at checkpoint `seq` (None = latest checkpoint)."""
+    CACHE = 4096                    # decompressed units kept
 
     def __init__(self, node_dir, seq=None, tail=False):
         """tail=True: every journaled write, checkpoint or not (rkcdpd's own
@@ -406,15 +628,16 @@ class PointView:
                 raise JournalError("seq %d is not a checkpoint" % seq)
             self.time = dict(pts)[seq]
         self.seq = seq
+        # mid-fold (folding_to set), base.raw is part old, part new: every
+        # literal from folded_seq on is re-applied (idempotent), and pages with
+        # XORs come from the stage (their content at folding_to) instead
+        self.folding = meta.get("folding_to") or 0
+        self.stage = _read_stage(node_dir, self.folding) if self.folding else {}
         self.base = os.open(os.path.join(node_dir, "base.raw"), os.O_RDONLY)
         self.size = os.fstat(self.base).st_size
-        self.map = ExtentMap()
-        for rtype, rseq, _t, off, ln, path, pos in iter_records(node_dir):
-            if rseq > seq:
-                break
-            if rtype in (W, Z) and rseq > meta["folded_seq"] and ln:
-                self.map.insert(off, off + ln, path if rtype == W else None, pos)
-        self._fds = {p: os.open(p, os.O_RDONLY) for p in self.map.paths()}
+        self.map = PageIndex(node_dir, meta["folded_seq"], seq, x_after=self.folding)
+        self._fds = {}
+        self._cache = OrderedDict()
 
     def _fd(self, path):
         fd = self._fds.get(path)
@@ -422,13 +645,73 @@ class PointView:
             fd = self._fds[path] = os.open(path, os.O_RDONLY)
         return fd
 
+    def _lit_bytes(self, s, e, pl, a, b):
+        kind, path, pos, stored, ustart, _seq = pl
+        if kind == KO:
+            return bytes(b - a)
+        if kind == KL:
+            return os.pread(self._fd(path), b - a, pos + (a - ustart))
+        return self._unit_slice(path, pos, stored, ustart, a, b)
+
+    def _unit_slice(self, path, pos, stored, ustart, a, b):
+        key = (path, pos)
+        got = self._cache.get(key)
+        if got is None:
+            got = zlib.decompress(os.pread(self._fd(path), stored, pos))
+            self._cache[key] = got
+            if len(self._cache) > self.CACHE:
+                self._cache.popitem(last=False)
+        else:
+            self._cache.move_to_end(key)
+        if b - ustart > len(got):
+            raise JournalError("unit at %s+%d shorter than its range" % (path, pos))
+        return got[a - ustart:b - ustart]
+
     def read(self, off, ln):
         ln = max(0, min(ln, self.size - off))
+        if not ln:
+            return b""
+        end = off + ln
         out = bytearray(os.pread(self.base, ln, off).ljust(ln, b"\0"))
-        for s, e, p, q in self.map.covering(off, ln):
-            a, b = max(s, off), min(e, off + ln)
-            out[a - off:b - off] = (bytes(b - a) if p is None
-                                    else os.pread(self._fd(p), b - a, q + (a - s)))
+        segs = list(self.map.ext.covering(off, ln))
+
+        def lay(s, e, pl):
+            a, b = max(s, off), min(e, end)
+            out[a - off:b - off] = self._lit_bytes(s, e, pl, a, b)
+
+        for s, e, pl in segs:                       # up to the fold point
+            if pl[5] <= self.folding:
+                lay(s, e, pl)
+        for pg in range(off // PAGE, (end - 1) // PAGE + 1):
+            st = self.stage.get(pg)                 # content at folding_to
+            if st is not None:
+                a, b = max(pg * PAGE, off), min(pg * PAGE + len(st), end)
+                if a < b:
+                    out[a - off:b - off] = st[a - pg * PAGE:b - pg * PAGE]
+        for s, e, pl in segs:                       # after it
+            if pl[5] > self.folding:
+                lay(s, e, pl)
+        units = {}
+        for pg in range(off // PAGE, (end - 1) // PAGE + 1):
+            for u in self.map.x.get(pg, ()):
+                units[u] = None
+        for u in sorted(units, key=lambda u: u[0]):
+            useq, us, ue, path, pos, stored = u
+            a, b = max(us, off), min(ue, end)
+            if a >= b:
+                continue
+            delta = self._unit_slice(path, pos, stored, us, a, b)
+            # an XOR applies to bytes whose latest literal is older than it
+            q = a
+            for s, e, pl in sorted((x for x in segs if x[0] < b and x[1] > a), key=lambda x: x[0]):
+                s2, e2 = max(s, a), min(e, b)
+                if q < s2:
+                    out[q - off:s2 - off] = _xor(bytes(out[q - off:s2 - off]), delta[q - a:s2 - a])
+                if pl[5] < useq:
+                    out[s2 - off:e2 - off] = _xor(bytes(out[s2 - off:e2 - off]), delta[s2 - a:e2 - a])
+                q = max(q, e2)
+            if q < b:
+                out[q - off:b - off] = _xor(bytes(out[q - off:b - off]), delta[q - a:b - a])
         return bytes(out)
 
     def export(self, target, progress=None, target_zeroed=True):
@@ -458,9 +741,18 @@ class PointView:
 
 
 # ------------------------------------------------------------------ retention
-def fold(node_dir, upto_seq, progress=None):
+def fold(node_dir, upto_seq, progress=None, _stop=None):
     """Apply every write up to checkpoint `upto_seq` into base.raw, then drop
-    the segments that hold nothing newer. Crash-safe at every step."""
+    the segments that hold nothing newer. Crash-safe at every step, and
+    idempotent: an XOR must never be applied twice, so
+      1. the final content (at upto_seq) of every page an XOR touches is
+         computed while base.raw is untouched and written to fold.stage,
+         atomically; only then is folding_to recorded
+      2. base.raw gets the final literal/zero data (rewriting it is harmless)
+         and the stage pages; then folded_seq, then the stage and old
+         segments go.
+    A crash in 1 leaves base.raw and the meta untouched; in 2, the redo
+    rewrites the same final bytes. _stop: test hook ("stage", "base")."""
     meta = read_meta(node_dir)
     if upto_seq <= meta["folded_seq"]:
         return
@@ -469,29 +761,44 @@ def fold(node_dir, upto_seq, progress=None):
         raise JournalError("seq %d is not a checkpoint" % upto_seq)
     if meta.get("folding_to", upto_seq) != upto_seq:
         raise JournalError("an interrupted fold to %d must finish first" % meta["folding_to"])
-    # from here base.raw stops matching folded_seq: hide every point below upto_seq
-    write_meta(node_dir, dict(meta, folding_to=upto_seq))
+    if not meta.get("folding_to"):
+        v = PointView(node_dir, upto_seq)
+        try:
+            pages = {pg: v.read(pg * PAGE, PAGE) for pg in v.map.x}
+        finally:
+            v.close()
+        _write_stage(node_dir, upto_seq, pages)
+        if _stop == "stage":
+            return
+        # from here base.raw stops matching folded_seq: hide every point below upto_seq
+        write_meta(node_dir, dict(meta, folding_to=upto_seq))
+    stage = _read_stage(node_dir, upto_seq)
+    idx = PageIndex(node_dir, meta["folded_seq"], upto_seq, x_after=upto_seq)
     base = os.open(os.path.join(node_dir, "base.raw"), os.O_WRONLY)
+    rd = PointView.__new__(PointView)               # just its unit readers
+    rd._fds, rd._cache = {}, OrderedDict()
     try:
-        for rtype, seq, _t, off, _ln, _p, _pos, data in iter_records(node_dir, with_data=True):
-            if seq > upto_seq:
-                break
-            if seq <= meta["folded_seq"]:
-                continue
-            if rtype == W:
-                os.pwrite(base, data, off)
-            elif rtype == Z:
-                done = 0
-                while done < _ln:
-                    n = min(BLOCK, _ln - done)
-                    os.pwrite(base, bytes(n), off + done)
-                    done += n
-                if progress:
-                    progress(seq, upto_seq)
+        items = list(idx.ext.items())
+        for i, (s, e, pl) in enumerate(items):
+            q = s
+            while q < e:
+                n = min(BLOCK, e - q)
+                os.pwrite(base, rd._lit_bytes(s, e, pl, q, q + n), q)
+                q += n
+            if _stop == "base" and i == len(items) // 2:
+                return
+            if progress:
+                progress(i + 1, len(items) + 1)
+        for pg, data in stage.items():
+            os.pwrite(base, data, pg * PAGE)
         os.fsync(base)
     finally:
         os.close(base)
+        for fd in rd._fds.values():
+            os.close(fd)
     write_meta(node_dir, {"folded_seq": upto_seq, "time": pts[upto_seq]})
+    os.remove(os.path.join(node_dir, STAGE))
+    _fsync_dir(node_dir)
     segs = segments(node_dir)
     for i, p in enumerate(segs[:-1]):          # never delete the open segment
         nxt_first = int(os.path.basename(segs[i + 1])[4:24])
