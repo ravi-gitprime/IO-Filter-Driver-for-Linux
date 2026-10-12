@@ -13,7 +13,12 @@ Runs on the manager itself (pairing stage seed_mgr_replica, or by hand):
      from then on rkcdpd saves each chunk's seed-time content into seed.raw
      the first time that chunk changes (copy-on-first-write)
   4. write manifest.seeded = {boot_id, time}; rkcdpd sees it, drains the
-     changes made since boot from the kernel bitmap, and reports CDP
+     changes made during the copy from the kernel bitmap, and reports CDP
+
+The bitmap is cleared just before the copy starts (with / frozen, so no write
+is in flight), so the drain covers only what changed while the copy ran -
+not everything since boot. On 12 Oct tgt11, up for days, drained ~30% of its
+disk: every block it had written since boot, though the copy already had them.
 
 Progress goes to <node>/seed.json (phase, percent, bytes, rate).
 
@@ -21,6 +26,7 @@ Progress goes to <node>/seed.json (phase, percent, bytes, rate).
   rkcdp-seed --status                                  print seed.json
 """
 import argparse
+import fcntl
 import json
 import os
 import re
@@ -94,6 +100,50 @@ def find_vm(hosts, uuid):
     return found[0] if found else (None, None)
 
 
+def cdp_char_dev(dm_name):
+    """/dev/cdpN of the dm-cdp target wrapping this node's disk."""
+    r = subprocess.run(["dmsetup", "status", dm_name], capture_output=True, text=True)
+    f = r.stdout.split()
+    if r.returncode != 0 or len(f) < 4 or f[2] != "cdp":
+        raise RuntimeError("dm %s is not a cdp target: the root disk is not wrapped yet "
+                           "(rkcdp-setup, then reboot)" % dm_name)
+    return "/dev/" + f[3]
+
+
+def clear_bitmap_quiesced(freeze, clear, thaw):
+    """Clear the dirty bitmap with nothing in flight. dm-cdp marks a chunk when
+    a write is SUBMITTED; clearing while one is in flight would drop its mark
+    though its data may not be on disk yet for the copy to read. A frozen
+    filesystem has no writes in flight, and every write after the thaw is
+    marked after the clear."""
+    freeze()
+    try:
+        clear()
+    finally:
+        thaw()
+
+
+def reset_bitmap(dm_name):
+    dev = cdp_char_dev(dm_name)
+
+    def freeze():
+        r = subprocess.run(["fsfreeze", "-f", "/"], capture_output=True, text=True, timeout=30)
+        if r.returncode != 0:
+            raise RuntimeError("fsfreeze -f / failed: %s" % r.stderr.strip())
+
+    def clear():
+        fd = os.open(dev, os.O_RDONLY | os.O_NONBLOCK)
+        try:
+            fcntl.ioctl(fd, 0xCD03)             # DM_CDP_IOC_BITMAP_CLEAR
+        finally:
+            os.close(fd)
+
+    def thaw():
+        subprocess.run(["fsfreeze", "-u", "/"], capture_output=True, timeout=30)
+
+    clear_bitmap_quiesced(freeze, clear, thaw)
+
+
 def disk_size(host, path):
     r = ssh(host, "blockdev --getsize64 %s 2>/dev/null || stat -c %%s %s" % (path, path))
     try:
@@ -123,7 +173,7 @@ def main():
     ap.add_argument("--status", action="store_true")
     a = ap.parse_args()
 
-    conf = {"journal": "/replication/_kvmdr/rkcdp", "node": socket.gethostname()}
+    conf = {"journal": "/replication/_kvmdr/rkcdp", "node": socket.gethostname(), "dm_name": "rkcdp"}
     conf.update(load_json(CONF, {}) or {})
     journal = a.journal or conf["journal"]
     node = conf.get("node") or socket.gethostname()
@@ -176,10 +226,17 @@ def main():
         CH = 64 << 20
         nchunks = (total + CH - 1) // CH
         start = 0
+        # resume only within the same boot: a reboot reset the bitmap, so writes
+        # to chunks copied before it are no longer tracked - copy again
         if resume.get("host") == host and resume.get("vmid") == vmid and resume.get("total") == total \
-                and isinstance(resume.get("chunk"), int):
+                and isinstance(resume.get("chunk"), int) and resume.get("boot_id") == boot_id():
             start = resume["chunk"] + 1
             log("resuming copy at chunk %d/%d" % (start, nchunks))
+        else:
+            reset_bitmap(conf["dm_name"])
+            resume.clear()
+            resume["boot_id"] = boot_id()
+            log("dirty bitmap cleared: the drain will cover only writes made during the copy")
         script = ("for i in $(seq %d %d); do "
                   "dd if=%s of=%s bs=%d skip=$i seek=$i count=1 conv=notrunc,sparse iflag=fullblock status=none || exit 1; "
                   "echo $i; done" % (start, nchunks - 1, disk, replica, CH))
@@ -227,7 +284,7 @@ def main():
         m["seed_point"] = {"time": now, "boot_id": boot_id()}
         m["size"] = total
         write_json(mp, m)
-        progress("drain", None, "waiting for rkcdpd to drain changes since boot")
+        progress("drain", None, "waiting for rkcdpd to drain changes made during the copy")
 
         # 5. wait for CDP; no cap — a live daemon is progress, only a dead
         #    one (no status update for 5 min) or a failure state ends this

@@ -100,9 +100,9 @@ class Writer:
         if not segs:
             return
         good = 0
-        for r in iter_records(self.node_dir):
-            if r[5] == segs[-1]:
-                good = r[6] + (r[4] if r[0] == W else 0)   # data_pos + payload
+        for p, sm, ok in _walk(self.node_dir):
+            if p == segs[-1] and ok:
+                good = sm["end"]
         if os.path.getsize(segs[-1]) > good:
             try:
                 os.truncate(segs[-1], good)
@@ -229,10 +229,102 @@ def iter_records(node_dir, with_data=False, warn=None):
             raise JournalError("%s at %s+%d" % (bad, p, pos))
 
 
+# Per-segment summaries, cached by (inode, size, mtime). A closed segment never
+# changes (rkcdp-store makes it immutable), so it is read and CRC-checked once
+# per process; after that only the open segment - at most ~30 s of writes - is
+# read again. Listing points used to read and CRC every byte of the journal on
+# every call: rkcdp-store does that once a minute per node, and on 12 Oct a
+# 2.7 GB journal read off the Pi's SD card every minute wedged the Pi.
+_SEG_CACHE = {}
+
+
+def _seg_summary(p):
+    """One segment on its own: {n, first, last, end, cps, bad}. n = records up
+    to the first bad one; end = file offset just past record n; cps = its
+    checkpoints [(seq, time)]; bad = why the scan stopped early, or None."""
+    st = os.stat(p)
+    key = (st.st_ino, st.st_size, st.st_mtime_ns)
+    hit = _SEG_CACHE.get(p)
+    if hit and hit[0] == key:
+        return hit[1]
+    try:
+        named = int(os.path.basename(p)[4:24])
+    except ValueError:
+        named = -1
+    sm = {"n": 0, "first": None, "last": None, "end": 0, "cps": [], "bad": None}
+    prev = -1
+    with open(p, "rb") as f:
+        pos = 0
+        while True:
+            hdr = f.read(HDR.size)
+            if not hdr:
+                break
+            bad = None
+            if len(hdr) < HDR.size:
+                bad = "short header"
+            else:
+                magic, rtype, seq, t, off, ln, crc = HDR.unpack(hdr)
+                if magic != MAGIC or rtype not in (W, C, Z):
+                    bad = "bad header"
+                else:
+                    dlen = ln if rtype == W else 0
+                    data = f.read(dlen)
+                    if len(data) < dlen:
+                        bad = "short data"
+                    elif zlib.crc32(data) != crc:
+                        bad = "crc mismatch"
+                    elif sm["n"] == 0 and seq != named:
+                        bad = "first seq %d does not match name" % seq
+                    elif seq <= prev:
+                        bad = "seq %d does not follow %d" % (seq, prev)
+            if bad:
+                sm["bad"] = bad
+                break
+            if sm["n"] == 0:
+                sm["first"] = seq
+            if rtype == C:
+                sm["cps"].append((seq, t))
+            sm["n"] += 1
+            sm["last"] = prev = seq
+            pos += HDR.size + dlen
+            sm["end"] = pos
+    _SEG_CACHE[p] = (key, sm)
+    return sm
+
+
+def _walk(node_dir, warn=None):
+    """Yield (path, summary, accepted) for every segment, applying the same
+    cross-segment rules as iter_records: a segment that does not start after
+    the previous one, or whose first record is bad, is foreign and skipped;
+    damage inside an accepted segment that is not the last raises."""
+    segs = segments(node_dir)
+    live = set(segs)
+    for p in list(_SEG_CACHE):
+        if p.startswith(seg_dir(node_dir)) and p not in live:
+            del _SEG_CACHE[p]                   # folded away
+    prev = -1
+    for i, p in enumerate(segs):
+        sm = _seg_summary(p)
+        bad = sm["bad"]
+        if bad in ("short header", "short data"):
+            bad = None                          # torn end: a crash mid-append, then a roll
+        if sm["n"] == 0 or sm["first"] <= prev:
+            why = bad or ("seq %d does not follow %d" % (sm["first"], prev) if sm["n"] else None)
+            if why and warn:
+                warn("skipping %s: %s" % (os.path.basename(p), why))
+            yield p, sm, False
+            continue
+        if bad and i != len(segs) - 1:
+            raise JournalError("%s at %s+%d" % (bad, p, sm["end"]))
+        yield p, sm, True
+        prev = sm["last"]
+
+
 def last_seq(node_dir):
     s = read_meta(node_dir)["folded_seq"]
-    for r in iter_records(node_dir):
-        s = r[1]
+    for _p, sm, ok in _walk(node_dir):
+        if ok:
+            s = sm["last"]
     return s
 
 
@@ -242,8 +334,10 @@ def checkpoints(node_dir):
     meta = read_meta(node_dir)
     floor = meta.get("folding_to")          # a fold was interrupted: base is past
     pts = [(meta["folded_seq"], meta["time"])] if meta.get("time") and not floor else []
-    pts += [(r[1], r[2]) for r in iter_records(node_dir)
-            if r[0] == C and r[1] > meta["folded_seq"] and (not floor or r[1] >= floor)]
+    for _p, sm, ok in _walk(node_dir):
+        if ok:
+            pts += [(q, t) for q, t in sm["cps"]
+                    if q > meta["folded_seq"] and (not floor or q >= floor)]
     return pts
 
 

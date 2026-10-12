@@ -230,6 +230,7 @@ class Daemon:
         self.w = None                 # journal writer; None until a base exists
         self.work = []                # [(off, len)] still to re-read into the journal
         self.work_total = self.work_done = 0
+        self.gate = 0                 # no re-read before every record below this seq is consumed
         self.dview = None             # {"view", "touched"} while re-reading queued extents
         self.resync = None            # {"pos", "view", "touched"} while comparing after a reboot
         self.kseq = None              # last kernel seq appended
@@ -292,6 +293,12 @@ class Daemon:
         """Add ranges to re-read, merged with what is already queued: one later
         read of a chunk covers every write before it, so overlap is waste
         (repeated overflows otherwise grow the backlog without bound)."""
+        # The ring may still hold records submitted before this bitmap was
+        # taken. A chunk read now has their data AND any later write; if one of
+        # those later writes was dropped (ring full), appending the older
+        # record after the chunk would put stale data back over it. So no
+        # chunk is read until every record submitted before now is consumed.
+        self.gate = max(self.gate, self.dev.status()["seq_next"])
         before = sum(n for _, n in self.work)
         ranges = sorted([tuple(e) for e in extents] + self.work)
         merged = []
@@ -305,6 +312,13 @@ class Daemon:
         self.work_total += sum(n for _, n in merged) - before
         if persist:
             write_json(self.p("recovery.json"), {"extents": self.work, "time": self.clock()})
+
+    def _gate_open(self, pending):
+        """True once every record submitted before the last bitmap take has
+        been appended (or dropped: then its chunk is in the queue)."""
+        if self.kseq is not None and self.kseq >= self.gate - 1:
+            return True
+        return not pending and self.dev.status()["ring_used"] == 0
 
     def _step_work(self):
         """Re-read one chunk of queued extents; append it only where it differs
@@ -514,7 +528,8 @@ class Daemon:
                 self.start()
             return pending
         if self.work:
-            self._step_work()
+            if self._gate_open(pending):
+                self._step_work()
         elif self.resync is not None:
             self._step_resync()
         now = self.clock()

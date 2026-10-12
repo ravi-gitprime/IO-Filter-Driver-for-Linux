@@ -60,7 +60,10 @@ class FakeDev:
 
     # --- Device interface
     def status(self):
-        return {"seq_next": self.seq, "ring_used": len(self.ring), "ring_size": self.ring_cap,
+        # the kernel reserves a record's ring slot at submission, so ring_used
+        # counts records not yet delivered too
+        used = len(self.ring) + sum(len(r) for r in self.inflight)
+        return {"seq_next": self.seq, "ring_used": used, "ring_size": self.ring_cap,
                 "overflows": self.overflows, "dev_sectors": SIZE // 512}
 
     def wait(self, ms):
@@ -215,3 +218,56 @@ if __name__ == "__main__":
     for seed in range(3):
         dirty, jb = drain_skips_what_the_seed_has(seed)
         print("ok drain seed=%d dirty=%dK journal=%dK" % (seed, dirty >> 10, jb >> 10))
+
+
+def drain_covers_only_the_copy(seed):
+    """12 Oct: tgt11, up for days, drained ~30% of its disk - every block written
+    since boot - though the seed copy held them. rkcdp-seed now clears the
+    bitmap (/ frozen) before copying, so the drain reads only what changed
+    while the copy ran. Every point must still read back exactly."""
+    import importlib.util
+    spec = importlib.util.spec_from_file_location(
+        "rkseed", os.path.join(os.path.dirname(__file__), "..", "rkcdp-seed.py"))
+    S = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(S)
+
+    rnd = random.Random(seed)
+    tmp = tempfile.mkdtemp()
+    conf = {"journal": tmp, "node": "n1", "device": None, "base_copy_mbps": 0,
+            "checkpoint_sec": 3, "window_sec": 10 ** 9, "freeze_cap_sec": 1}
+    root = os.path.join(tmp, "n1")
+    os.makedirs(root)
+    dev = FakeDev(rnd)
+    workload(dev, rnd, 2000)                        # days of uptime: the whole disk is dirty
+    dev.inflight.clear(); dev.ring.clear()
+    since_boot = len(dev.bitmap) * BM_CHUNK
+    order = []
+    S.clear_bitmap_quiesced(lambda: (order.append("freeze"), dev.freeze()),
+                            lambda: (order.append("clear"), dev.bitmap.clear()),
+                            lambda: (order.append("thaw"), dev.thaw()))
+    assert order == ["freeze", "clear", "thaw"], order
+    rep = bytearray(SIZE)                           # copy WHILE writes continue
+    for off in range(0, SIZE, 1 << 20):
+        rep[off:off + (1 << 20)] = dev.disk[off:off + (1 << 20)]
+        workload(dev, rnd, 2)
+    during = len(dev.bitmap) * BM_CHUNK
+    open(os.path.join(root, "replica.raw"), "wb").write(rep)
+    json.dump({"seeded": {"boot_id": dev.boot_id, "time": 1}}, open(os.path.join(root, "manifest.json"), "w"))
+    d = rkcdpd.Daemon(conf, dev, clock=Clock())
+    d.start()
+    drained = d.work_total
+    snaps, pending = {}, b""
+    for _ in range(60):
+        workload(dev, rnd, rnd.randint(0, 10))
+        pending = run_until_quiet(d, dev, snaps, pending, 3)
+    run_until_quiet(d, dev, snaps, pending, 60)
+    verify(root, snaps)
+    assert drained <= during, "drain %d > dirtied during the copy %d" % (drained, during)
+    assert drained < since_boot / 2, "drain %d ~ since boot %d" % (drained, since_boot)
+    return since_boot, during, drained
+
+
+if __name__ == "__main__":
+    for seed in range(3):
+        sb, du, dr = drain_covers_only_the_copy(seed)
+        print("ok seed-drain seed=%d since-boot=%dK during-copy=%dK drained=%dK" % (seed, sb >> 10, du >> 10, dr >> 10))
