@@ -144,22 +144,24 @@ def pick(node_dir, seq=None, at=None):
     return pts[-1][0]
 
 
-def serve(node_dir, seq, bind, port, ready=None, stop=None):
-    """Serve until killed, or until `stop` (threading.Event) is set."""
-    t0 = time.time()
-    view = J.PointView(node_dir, seq)
-    name = os.path.basename(os.path.normpath(node_dir))
-    log("point seq %d (%s), indexed %d extents in %.1fs" % (
-        view.seq, time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(view.time)), len(view.map), time.time() - t0))
-    lease_name = "pit-%s-%d" % (socket.gethostname(), os.getpid())
-    J.lease(node_dir, lease_name, time.time())
+class RawView:
+    """A seed file as an export: the same read()/size interface as a point."""
 
-    def keep_lease():
-        while True:
-            time.sleep(30)
-            J.lease(node_dir, lease_name, time.time())
-    threading.Thread(target=keep_lease, daemon=True).start()
+    def __init__(self, path):
+        self.path = path
+        self.fd = os.open(path, os.O_RDONLY)
+        self.size = os.fstat(self.fd).st_size
 
+    def read(self, off, ln):
+        out = os.pread(self.fd, ln, off)
+        return out + bytes(ln - len(out))
+
+    def close(self):
+        os.close(self.fd)
+
+
+def serve_view(view, name, bind, port, ready=None, stop=None):
+    """Serve `view` read-only over NBD until `stop` (threading.Event) is set."""
     exp = Export(view, name)
     srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -187,6 +189,36 @@ def serve(node_dir, seq, bind, port, ready=None, stop=None):
             threading.Thread(target=client, args=(c, addr), daemon=True).start()
     finally:
         srv.close()
+
+
+def serve_seed(path, name, bind, port, ready=None, stop=None):
+    """Serve a seed file (immutable on the share: no lease needed)."""
+    view = RawView(path)
+    log("seed %s, %d bytes" % (os.path.basename(path), view.size))
+    try:
+        serve_view(view, name, bind, port, ready, stop)
+    finally:
+        view.close()
+
+
+def serve(node_dir, seq, bind, port, ready=None, stop=None):
+    """Serve until killed, or until `stop` (threading.Event) is set."""
+    t0 = time.time()
+    view = J.PointView(node_dir, seq)
+    name = os.path.basename(os.path.normpath(node_dir))
+    log("point seq %d (%s), indexed %d extents in %.1fs" % (
+        view.seq, time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(view.time)), len(view.map), time.time() - t0))
+    lease_name = "pit-%s-%d" % (socket.gethostname(), os.getpid())
+    J.lease(node_dir, lease_name, time.time())
+
+    def keep_lease():
+        while True:
+            time.sleep(30)
+            J.lease(node_dir, lease_name, time.time())
+    threading.Thread(target=keep_lease, daemon=True).start()
+    try:
+        serve_view(view, name, bind, port, ready, stop)
+    finally:
         try:
             os.unlink(os.path.join(node_dir, "leases", lease_name))
         except OSError:

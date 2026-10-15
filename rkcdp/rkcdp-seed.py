@@ -1,33 +1,33 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0
 """
-rkcdp-seed - seed this node's replica from its own VM disk, copied by the host.
+rkcdp-seed - take a point-in-time seed of this manager's disk, copied by its host.
 
-Runs on the manager itself (pairing stage seed_mgr_replica, or by hand):
-  1. find which Proxmox host runs this VM (match our SMBIOS uuid across
-     /opt/kvmdr/hypervisors.json hosts) and the VM's disk
-  2. on that host: chunked dd of the disk -> <journal>/<node>/replica.raw
-     (64 MiB chunks, sparse, in place; the VM keeps running). Resumable:
-     seed.json remembers the last finished chunk, a retry continues from it
-  3. create an empty sparse seed.raw beside it and record the seed point;
-     from then on rkcdpd saves each chunk's seed-time content into seed.raw
-     the first time that chunk changes (copy-on-first-write)
-  4. write manifest.seeded = {boot_id, time}; rkcdpd sees it, drains the
-     changes made during the copy from the kernel bitmap, and reports CDP
+Runs on the manager itself (pairing stage seed_mgr_<node>, the Manager
+Recovery "New seed" button, or by hand):
 
-The bitmap is cleared and the ring emptied just before the copy starts (with /
-frozen, so no write is in flight), so the journal starts at the copy: the drain
-covers only what changed while it ran, and no write from before it is
-journaled. On 12 Oct tgt11, up for days, drained ~30% of its disk (every block
-written since boot), and a later seed journaled 555 MB of ring backlog - every
-write since rkcdpd last stopped - though the copy already had all of it.
+  1. find which Proxmox host runs this VM (our SMBIOS uuid, across
+     /opt/kvmdr/hypervisors.json) and its boot disk
+  2. on that host, QEMU's own backup job (blockdev-backup, sync=full) copies
+     the disk to <root>/<node>/seed-<t>.raw.part on the storage share. QEMU
+     keeps the seed at the instant the job started: a block the VM rewrites
+     during the copy is copied first (copy-before-write). The VM keeps
+     running; nothing is installed or running inside it for this.
+  3. seed-<t>.json records the VM (memory, cores, MAC, firmware, IPs), the
+     .part is synced and renamed to seed-<t>.raw - complete, whole, never
+     touched again
+  4. the storage host (rkcdp-store) makes it sparse and immutable and keeps
+     the newest 2 seeds
 
-Progress goes to <node>/seed.json (phase, percent, bytes, rate).
+The seed is crash-consistent (as after a power cut at the job's start):
+ext4 replays its journal, Postgres its WAL. A rebuilt node then rejoins
+the live primary as a standby (kvmdr-db-fence / heal-standby).
 
-  rkcdp-seed [--journal DIR] [--host IP] [--vmid N]   (both auto-detected)
-  rkcdp-seed --status                                  print seed.json
+  rkcdp-seed [--root DIR] [--host IP --vmid N]   (both auto-detected)
+  rkcdp-seed --status                             print seed.json
 """
 import argparse
+import base64
 import fcntl
 import json
 import os
@@ -37,8 +37,14 @@ import subprocess
 import sys
 import time
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import rkseed as S  # noqa: E402
+
 CONF = "/etc/rkcdp/rkcdp.conf"
 HOSTS_FILE = "/opt/kvmdr/hypervisors.json"
+LOCK = "/run/rkcdp-seed.lock"
+JOB = "rkcdp-seed"
+TARGET = "rkcdp-seed-target"
 SSH = ["ssh", "-o", "StrictHostKeyChecking=no", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8"]
 
 
@@ -51,24 +57,30 @@ def ssh(host, cmd, timeout=60):
     return subprocess.run(SSH + ["root@%s" % host, cmd], capture_output=True, text=True, timeout=timeout)
 
 
-def write_json(path, obj):
-    tmp = path + ".tmp"
-    with open(tmp, "w") as f:
-        json.dump(obj, f, indent=1)
-    os.replace(tmp, path)
+def host_sh(host, script, timeout=120):
+    """Run a bash script on the host; raise with its stderr on failure."""
+    b = base64.b64encode(script.encode()).decode()
+    r = ssh(host, "echo %s | base64 -d | bash" % b, timeout=timeout)
+    if r.returncode != 0:
+        raise RuntimeError("on %s: %s" % (host, (r.stderr or r.stdout).strip()[-400:]))
+    return r.stdout
 
 
-def load_json(path, default=None):
-    try:
-        with open(path) as f:
-            return json.load(f)
-    except Exception:
-        return default
+class HostMonitor:
+    """QMP commands to one VM, through Proxmox's own monitor helper on its host
+    (the same call rkcdp-rebuild uses for block-stream)."""
 
+    PERL = ("use PVE::QemuServer::Monitor qw(mon_cmd); use JSON; "
+            "my $r = mon_cmd($ARGV[0], $ARGV[1], %{decode_json($ARGV[2])}); "
+            "print encode_json(ref($r) ? $r : {}), qq{\\n};")
 
-def boot_id():
-    with open("/proc/sys/kernel/random/boot_id") as f:
-        return f.read().strip()
+    def __init__(self, host, vmid):
+        self.host, self.vmid = host, vmid
+
+    def __call__(self, cmd, **args):
+        script = "perl -e '%s' %s %s '%s'" % (self.PERL, self.vmid, cmd, json.dumps(args))
+        out = host_sh(self.host, script, timeout=120).strip().splitlines()
+        return json.loads(out[-1]) if out else {}
 
 
 def my_uuid():
@@ -87,7 +99,6 @@ def find_vm(hosts, uuid):
     VM 9100 shared tgt11's MAC), so the seed copied the wrong disk."""
     if not re.fullmatch(r"[0-9a-f-]{36}", uuid or ""):
         raise RuntimeError("cannot read a valid /sys/class/dmi/id/product_uuid: %r" % uuid)
-    # judge by output only: grep's exit code is 1 whenever a file does not match
     script = "grep -liE '^smbios1:.*uuid=%s' /etc/pve/qemu-server/*.conf 2>/dev/null; true" % uuid
     found = []
     for h in hosts:
@@ -102,246 +113,209 @@ def find_vm(hosts, uuid):
     return found[0] if found else (None, None)
 
 
-def cdp_char_dev(dm_name):
-    """/dev/cdpN of the dm-cdp target wrapping this node's disk."""
-    r = subprocess.run(["dmsetup", "status", dm_name], capture_output=True, text=True)
-    f = r.stdout.split()
-    if r.returncode != 0 or len(f) < 4 or f[2] != "cdp":
-        raise RuntimeError("dm %s is not a cdp target: the root disk is not wrapped yet "
-                           "(rkcdp-setup, then reboot)" % dm_name)
-    return "/dev/" + f[3]
+def vm_config(host, vmid):
+    """qm config as a dict, and the boot disk's key (scsi0/virtio0/sata0/ide0)."""
+    out = host_sh(host, "qm config %d" % vmid, timeout=60)
+    conf = {}
+    for line in out.splitlines():
+        if ": " in line:
+            k, v = line.split(": ", 1)
+            conf[k.strip()] = v.strip()
+    key = None
+    m = re.search(r"order=([^;,\s]+)", conf.get("boot", ""))
+    if m and re.fullmatch(r"(scsi|virtio|sata|ide)\d+", m.group(1)) and m.group(1) in conf:
+        key = m.group(1)
+    if not key:
+        key = next((k for k in ("scsi0", "virtio0", "sata0", "ide0") if k in conf), None)
+    if not key or "media=cdrom" in conf.get(key, ""):
+        raise RuntimeError("cannot find the boot disk of VM %d on %s" % (vmid, host))
+    return conf, key
 
 
-def clear_bitmap_quiesced(freeze, clear, thaw):
-    """Clear the dirty bitmap and empty the ring with nothing in flight.
-    dm-cdp marks a chunk when a write is SUBMITTED; clearing while one is in
-    flight would drop its mark though its data may not be on disk yet for the
-    copy to read. A frozen filesystem has no writes in flight, so every record
-    in the ring is complete and older than the copy, and every write after the
-    thaw is marked and recorded after the clear."""
-    freeze()
+def vm_summary(conf, key):
+    """What rkcdp-rebuild needs to recreate the VM."""
+    mac, bridge = None, None
+    m = re.search(r"=([0-9A-Fa-f:]{17})", conf.get("net0", ""))
+    if m:
+        mac = m.group(1).lower()
+    m = re.search(r"bridge=([^,]+)", conf.get("net0", ""))
+    if m:
+        bridge = m.group(1)
+    cores = int(re.match(r"\d+", conf.get("cores", "1")).group(0))
+    sockets = int(re.match(r"\d+", conf.get("sockets", "1")).group(0))
+    mem = int(re.match(r"\d+", conf.get("memory", "2048")).group(0))
+    return {"disk_key": key, "volume": conf[key].split(",")[0], "mem_mb": mem, "cpus": cores * sockets,
+            "macs": {"net0": mac} if mac else {}, "bridge": bridge,
+            "firmware": "efi" if conf.get("bios") == "ovmf" else "bios",
+            "scsihw": conf.get("scsihw"), "machine": conf.get("machine"), "name": conf.get("name")}
+
+
+def source_node(mon, key):
+    """Node name of the VM's boot disk, for blockdev-backup. Proxmox names the
+    drive drive-<key> (-drive) or the qdev <key> (-blockdev); the node name
+    itself differs between versions, so read it from query-block."""
+    for b in mon("query-block") or []:
+        ins = b.get("inserted") or {}
+        if not ins.get("node-name"):
+            continue
+        dev, qdev = b.get("device") or "", b.get("qdev") or ""
+        if dev == "drive-" + key or qdev == key or qdev.startswith("/machine/peripheral/%s/" % key) \
+                or qdev.rstrip("/").split("/")[-1] == key:
+            return ins["node-name"]
+    raise RuntimeError("QEMU of this VM has no block device for %s" % key)
+
+
+def clear_leftover(mon):
+    """A seed that died mid-way leaves its job / target node in QEMU."""
+    for j in mon("query-jobs") or []:
+        if j.get("id") == JOB:
+            if j.get("status") not in ("concluded", "null"):
+                try:
+                    mon("job-cancel", id=JOB, force=True)
+                except Exception:
+                    pass
+                for _ in range(100):
+                    if all(x.get("id") != JOB or x.get("status") == "concluded" for x in (mon("query-jobs") or [])):
+                        break
+                    time.sleep(0.2)
+            try:
+                mon("job-dismiss", id=JOB)
+            except Exception:
+                pass
+    if any(n.get("node-name") == TARGET for n in (mon("query-named-block-nodes") or [])):
+        mon("blockdev-del", **{"node-name": TARGET})
+
+
+def run_backup(mon, src, part, size, progress, poll=2.0, clock=time.time, sleep=time.sleep):
+    """Point-in-time copy of node `src` into the (existing, sized) file `part`."""
+    clear_leftover(mon)
+    mon("blockdev-add", **{"node-name": TARGET, "driver": "raw",
+                           "file": {"driver": "file", "filename": part}})
     try:
-        clear()
+        mon("blockdev-backup", **{"job-id": JOB, "device": src, "target": TARGET,
+                                  "sync": "full", "auto-dismiss": False})
+        t0 = clock()
+        samples = []
+        last = None
+        while True:
+            j = next((x for x in (mon("query-jobs") or []) if x.get("id") == JOB), None)
+            if j is None:
+                raise RuntimeError("backup job vanished")
+            done, total = j.get("current-progress", 0), j.get("total-progress") or size
+            if j.get("status") == "concluded":
+                if j.get("error"):
+                    raise RuntimeError("backup failed: %s" % j["error"])
+                if done < total:
+                    raise RuntimeError("backup ended at %d of %d bytes" % (done, total))
+                break
+            now = clock()
+            samples = [s for s in samples if now - s[0] <= 60] + [(now, done)]
+            rate = (samples[-1][1] - samples[0][1]) / (samples[-1][0] - samples[0][0]) \
+                if len(samples) > 1 and samples[-1][0] > samples[0][0] else 0.0
+            pct = int(done * 100 / total) if total else 0
+            if pct != last:
+                progress("copy", pct, "copying disk (point in time %s)" % time.strftime(
+                    "%H:%M:%S", time.localtime(t0)), done=done, total=total,
+                    mbps=round(rate / 1048576, 1), eta_sec=int((total - done) / rate) if rate > 0 else None)
+                last = pct
+            sleep(poll)
     finally:
-        thaw()
-
-
-def empty_ring(read):
-    """Read and discard the ring until it is empty. Returns bytes discarded."""
-    n = 0
-    while True:
         try:
-            b = read()
-        except BlockingIOError:
-            break
-        if not b:
-            break
-        n += len(b)
-    return n
-
-
-def reset_bitmap(dm_name):
-    dev = cdp_char_dev(dm_name)
-
-    def freeze():
-        r = subprocess.run(["fsfreeze", "-f", "/"], capture_output=True, text=True, timeout=30)
-        if r.returncode != 0:
-            raise RuntimeError("fsfreeze -f / failed: %s" % r.stderr.strip())
-
-    def clear():
-        fd = os.open(dev, os.O_RDONLY | os.O_NONBLOCK)
+            mon("job-dismiss", id=JOB)
+        except Exception:
+            pass
         try:
-            fcntl.ioctl(fd, 0xCD03)             # DM_CDP_IOC_BITMAP_CLEAR
-            n = empty_ring(lambda: os.read(fd, 16 << 20))
-            if n:
-                log("discarded %d MiB of ring backlog written before the copy" % (n >> 20))
-        finally:
-            os.close(fd)
-
-    def thaw():
-        subprocess.run(["fsfreeze", "-u", "/"], capture_output=True, timeout=30)
-
-    clear_bitmap_quiesced(freeze, clear, thaw)
+            mon("blockdev-del", **{"node-name": TARGET})
+        except Exception:
+            pass
+    return t0
 
 
-def disk_size(host, path):
-    r = ssh(host, "blockdev --getsize64 %s 2>/dev/null || stat -c %%s %s" % (path, path))
+def take_seed(nd, mon, sh, key, size, info, progress, clock=time.time, sleep=time.sleep, poll=2.0):
+    """One seed into node dir nd. `sh` runs a shell script where the disk is
+    (the host): it creates, syncs and renames the file, so the .raw only ever
+    appears complete. Returns the final .raw path."""
+    t = int(clock())
+    while os.path.exists(os.path.join(nd, "seed-%d.raw" % t)) or os.path.exists(os.path.join(nd, "seed-%d.raw.part" % t)):
+        t += 1
+    part = os.path.join(nd, "seed-%d.raw.part" % t)
+    final = os.path.join(nd, "seed-%d.raw" % t)
+    sh("set -e; rm -f %s; truncate -s %d %s" % (part, size, part))
     try:
-        return int(r.stdout.split()[0])
-    except (ValueError, IndexError):
-        return 0
-
-
-def vm_disk(host, vmid):
-    r = ssh(host, "qm config %d | grep -E '^(scsi|virtio|sata)0:' | head -1" % vmid)
-    m = re.search(r":\s*([^,\s]+)", r.stdout)
-    if not m:
-        raise SystemExit("cannot find boot disk of VM %d on %s: %s" % (vmid, host, r.stdout.strip() or r.stderr.strip()))
-    vol = m.group(1)
-    r = ssh(host, "pvesm path %s" % vol)
-    path = r.stdout.strip()
-    if r.returncode != 0 or not path:
-        raise SystemExit("pvesm path %s failed on %s: %s" % (vol, host, r.stderr.strip()))
-    return vol, path
+        progress("copy", 0, "starting QEMU backup", total=size)
+        t_point = run_backup(mon, source_node(mon, key), part, size, progress, poll=poll, clock=clock, sleep=sleep)
+        progress("finish", 100, "syncing to storage")
+        meta = dict(info, time=t_point, size=size, file=os.path.basename(final))
+        S.write_json(os.path.join(nd, "seed-%d.json" % t), meta)
+        # zeros become holes (fallocate -d; a no-op where the share cannot punch)
+        progress("finish", 100, "making it sparse")
+        sh("fallocate -d %s 2>/dev/null || true" % part)
+        sh("set -e; sync %s; mv -n %s %s; test -f %s" % (part, part, final, final))
+    except BaseException:
+        try:
+            sh("rm -f %s" % part)
+        except Exception:
+            pass
+        raise
+    return final, t_point
 
 
 def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--journal")
+    ap = argparse.ArgumentParser(prog="rkcdp-seed")
+    ap.add_argument("--root", "--journal", dest="root")
     ap.add_argument("--host")
     ap.add_argument("--vmid", type=int)
     ap.add_argument("--status", action="store_true")
     a = ap.parse_args()
 
-    conf = {"journal": "/replication/_kvmdr/rkcdp", "node": socket.gethostname(), "dm_name": "rkcdp"}
-    conf.update(load_json(CONF, {}) or {})
-    journal = a.journal or conf["journal"]
+    conf = {"journal": "/replication/_kvmdr/rkcdp", "node": socket.gethostname()}
+    conf.update(S.load_json(CONF, {}) or {})
+    root = a.root or conf["journal"]
     node = conf.get("node") or socket.gethostname()
-    nd = os.path.join(journal, node)
-    os.makedirs(nd, exist_ok=True)
+    nd = os.path.join(root, node)
     seed_json = os.path.join(nd, "seed.json")
 
     if a.status:
-        print(json.dumps(load_json(seed_json, {"phase": "none"}), indent=1))
+        print(json.dumps(S.load_json(seed_json, {"phase": "none"}), indent=1))
         return 0
 
-    resume = dict((load_json(seed_json, {}) or {}).get("resume") or {})
+    os.makedirs(nd, exist_ok=True)
+    lockf = open(LOCK, "w")
+    try:
+        fcntl.flock(lockf, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        log("a seed is already running on this node")
+        return 2
+    started = time.time()
 
     def progress(phase, pct=None, msg="", **kw):
-        d = {"phase": phase, "percent": pct, "msg": msg, "time": time.time(), "node": node}
+        d = {"phase": phase, "percent": pct, "msg": msg, "time": time.time(), "started": started,
+             "node": node, "pid": os.getpid()}
         d.update(kw)
-        if "chunk" in kw:
-            resume.update(host=kw.get("host"), vmid=kw.get("vmid"), total=kw.get("total"), chunk=kw["chunk"])
-        if phase == "done":
-            resume.clear()
-        d["resume"] = dict(resume)
-        write_json(seed_json, d)
+        S.write_json(seed_json, d)
         log("%s %s%s" % (phase, ("%d%% " % pct) if pct is not None else "", msg))
 
     try:
-        # 1. locate the VM
         progress("locate", None, "finding this VM on its host")
         host, vmid = a.host, a.vmid
         if not (host and vmid):
-            hosts = load_json(HOSTS_FILE, []) or []
-            if a.host:
-                hosts = [{"ip": a.host}]
+            hosts = [{"ip": a.host}] if a.host else (S.load_json(HOSTS_FILE, []) or [])
             host, vmid = find_vm(hosts, my_uuid())
         if not host or not vmid:
             raise RuntimeError("could not find a VM with this node's SMBIOS uuid on any host in %s" % HOSTS_FILE)
-        vol, disk = vm_disk(host, vmid)
-        total = disk_size(host, disk)
-        r = ssh(host, "test -d %s && echo ok" % journal)
-        if "ok" not in r.stdout:
-            raise RuntimeError("host %s cannot see %s (replication share not mounted there)" % (host, journal))
-        progress("locate", 0, "VM %d on %s, disk %s" % (vmid, host, vol), host=host, vmid=vmid, disk=disk)
-
-        if os.path.exists(os.path.join(nd, "base.raw")):
-            raise RuntimeError("%s already holds a journal (base.raw): release it on the storage "
-                               "host and remove the directory before seeding again" % nd)
-
-        # 2. replica.raw on the host, in place, chunked and resumable:
-        #    64 MiB chunks, one ssh session; the host prints each finished
-        #    chunk index, seed.json keeps it, a retry resumes from there.
-        replica = os.path.join(nd, "replica.raw")
-        if not os.path.exists(replica):
-            with open(replica, "wb") as f:
-                f.truncate(total)
-        CH = 64 << 20
-        nchunks = (total + CH - 1) // CH
-        start = 0
-        # resume only within the same boot: a reboot reset the bitmap, so writes
-        # to chunks copied before it are no longer tracked - copy again
-        if resume.get("host") == host and resume.get("vmid") == vmid and resume.get("total") == total \
-                and isinstance(resume.get("chunk"), int) and resume.get("boot_id") == boot_id():
-            start = resume["chunk"] + 1
-            log("resuming copy at chunk %d/%d" % (start, nchunks))
-        else:
-            reset_bitmap(conf["dm_name"])
-            resume.clear()
-            resume["boot_id"] = boot_id()
-            log("dirty bitmap cleared: the drain will cover only writes made during the copy")
-        script = ("for i in $(seq %d %d); do "
-                  "dd if=%s of=%s bs=%d skip=$i seek=$i count=1 conv=notrunc,sparse iflag=fullblock status=none || exit 1; "
-                  "echo $i; done" % (start, nchunks - 1, disk, replica, CH))
-        cmd = SSH + ["root@%s" % host, script]
-        p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, bufsize=1)
-        t0 = time.time()
-        samples = []
-        last_pct = -1
-        last_w = 0
-        for line in p.stdout:
-            line = line.strip()
-            if not line.isdigit():
-                continue
-            i = int(line)
-            done_b = min(total, (i + 1) * CH)
-            frac = done_b / total
-            pct = int(frac * 100)
-            now = time.time()
-            samples.append((now, done_b))
-            samples = [x for x in samples if now - x[0] <= 60] or samples[-1:]
-            rate = 0.0
-            if len(samples) >= 2 and samples[-1][0] > samples[0][0]:
-                rate = (samples[-1][1] - samples[0][1]) / (samples[-1][0] - samples[0][0])
-            eta = int((total - done_b) / rate) if rate > 0 else None
-            if pct != last_pct or now - last_w > 5:
-                progress("copy", pct, "copying disk on %s" % host, host=host, vmid=vmid,
-                         chunk=i, done=done_b, total=total, mbps=round(rate / 1048576, 1), eta_sec=eta)
-                last_pct, last_w = pct, now
-        rc = p.wait()
-        if rc != 0:
-            raise RuntimeError("copy failed on %s (rc=%s): %s" % (host, rc, (p.stderr.read() or "")[-200:].strip()))
-        progress("copy", 100, "replica.raw written", host=host, vmid=vmid)
-
-        # 3. seed point: empty sparse seed.raw; rkcdpd fills it copy-on-first-write
-        seed = os.path.join(nd, "seed.raw")
-        if not os.path.exists(seed):
-            with open(seed, "wb") as f:
-                f.truncate(total)
-
-        # 4. tell rkcdpd
-        mp = os.path.join(nd, "manifest.json")
-        m = load_json(mp, {}) or {}
-        now = time.time()
-        m["seeded"] = {"boot_id": boot_id(), "time": now, "host": host, "vmid": vmid, "disk": vol}
-        m["seed_point"] = {"time": now, "boot_id": boot_id()}
-        m["size"] = total
-        write_json(mp, m)
-        progress("drain", None, "waiting for rkcdpd to drain changes made during the copy")
-
-        # 5. wait for CDP; no cap — a live daemon is progress, only a dead
-        #    one (no status update for 5 min) or a failure state ends this
-        st_path = os.path.join(nd, "status.json")
-        last_pct, last_log = None, 0.0
-        t_seed = time.time()
-        seen_live = False
-        while True:
-            st = load_json(st_path, {}) or {}
-            # only a status written after the seed counts: a leftover one from
-            # an earlier run could say CDP (false "protected") or be old (false
-            # "rkcdpd died")
-            fresh = float(st.get("time") or 0) > t_seed
-            age = time.time() - float(st.get("time") or 0)
-            state = st.get("state") if fresh else None
-            if fresh:
-                seen_live = True
-            if state == "CDP":
-                progress("done", 100, "protected")
-                return 0
-            if seen_live and age > 300:
-                raise RuntimeError("rkcdpd stopped updating status (%d s ago)" % age)
-            if not fresh or age > 10:
-                if time.time() - last_log >= 30:
-                    progress("drain", None, "rkcdpd is not running - start it: systemctl enable --now rkcdpd")
-                    last_log = time.time()
-            elif state not in ("WAITING", None):   # RECOVERING / RESYNC is the drain itself
-                done, tot = st.get("recovery_done"), st.get("recovery_total")
-                pct = int(done * 100 / tot) if done is not None and tot else None
-                if pct != last_pct or time.time() - last_log >= 30:
-                    progress("drain", pct, "rkcdpd %s%s" % (state.lower(), " %d%%" % pct if pct is not None else ""))
-                    last_pct, last_log = pct, time.time()
-            time.sleep(2)
+        vconf, key = vm_config(host, vmid)
+        if "ok" not in host_sh(host, "test -d %s && echo ok || true" % root):
+            raise RuntimeError("host %s cannot see %s (replication share not mounted there)" % (host, root))
+        mon = HostMonitor(host, vmid)
+        blk = next(b for b in (mon("query-block") or []) if (b.get("inserted") or {}).get("node-name") == source_node(mon, key))
+        size = int(blk["inserted"]["image"]["virtual-size"])
+        info = {"node": node, "host": host, "vmid": vmid, "vm": vm_summary(vconf, key),
+                "ips": subprocess.run(["hostname", "-I"], capture_output=True, text=True).stdout.split()}
+        progress("locate", 0, "VM %d on %s, disk %s" % (vmid, host, key), host=host, vmid=vmid, total=size)
+        final, t_point = take_seed(nd, mon, lambda s: host_sh(host, s, timeout=600), key, size, info, progress)
+        progress("done", 100, "seed taken %s" % time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(t_point)),
+                 file=os.path.basename(final), seed_time=t_point, host=host, vmid=vmid, total=size)
+        return 0
     except Exception as e:
         progress("failed", None, str(e))
         log("FAILED: %s" % e)

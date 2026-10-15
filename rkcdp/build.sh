@@ -12,7 +12,7 @@ for prog in rkcdpd rkcdp-rebuild rkcdp-seed rkcdp-pit; do
     echo "== $prog"
     rm -rf "dist/$prog.dist"
     ionice -c3 nice -n19 python3 -m nuitka --standalone --output-dir=dist --output-filename=$prog \
-        --include-module=dmcdp --include-module=rkjournal --include-module=rkpit \
+        --include-module=dmcdp --include-module=rkjournal --include-module=rkpit --include-module=rkseed \
         --assume-yes-for-downloads --remove-output "$prog.py"
 done
 echo "== assets"

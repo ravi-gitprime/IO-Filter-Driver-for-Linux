@@ -29,6 +29,11 @@ So for each <node>/:
 A node - or ransomware with root on both managers - can stop writing, or
 add junk, but cannot erase or alter any point older than the open segment.
 
+Seed-only nodes (Manager Recovery today: <node>/seed-<t>.raw, see rkseed.py)
+need no journal: each complete seed and its .json are made immutable the
+moment they appear; the newest 2 are kept, an older one is removed only once
+both newer ones are locked; a .part abandoned for 6 h is removed.
+
 Retention moves here too: only this daemon may unlock. Every minute it folds
 points older than --window into base.raw (unlock base + the segments being
 dropped, fold, relock). It never folds while a recovery holds a lease.
@@ -48,6 +53,7 @@ import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import rkjournal as J  # noqa: E402
+import rkseed as S  # noqa: E402
 
 FS_IOC_GETFLAGS = 0x80086601
 FS_IOC_SETFLAGS = 0x40086602
@@ -88,8 +94,56 @@ def set_flag(path, flag, on):
         os.close(fd)
 
 
-def is_node_dir(d):
+def is_journal_dir(d):
     return os.path.isdir(os.path.join(d, "journal")) and os.path.exists(os.path.join(d, "base.raw"))
+
+
+def is_node_dir(d):
+    return is_journal_dir(d) or S.is_seed_dir(d)
+
+
+PART_STALE_SEC = 6 * 3600
+
+
+def immutable(p):
+    try:
+        return bool(get_flags(p) & FS_IMMUTABLE_FL)
+    except OSError:
+        return False
+
+
+def lock_seeds(d, now, keep=S.KEEP):
+    """Seed-only node: every complete seed (and its .json) immutable at once;
+    keep the newest `keep`, remove older ones - but only once every newer seed
+    is locked, so a node never has fewer than `keep` safe seeds. A .part left
+    by a host that died mid-copy is removed after PART_STALE_SEC.
+    Returns the number of changes."""
+    n = 0
+    seeds = S.seeds(d)
+    for _t, raw, meta in seeds:
+        n += set_flag(raw, FS_IMMUTABLE_FL, True)
+        if os.path.exists(meta):
+            n += set_flag(meta, FS_IMMUTABLE_FL, True)
+    old, newest = seeds[:-keep] if keep else seeds, seeds[-keep:] if keep else []
+    if old and all(immutable(raw) for _t, raw, _m in newest):
+        for _t, raw, meta in old:
+            for p in (raw, meta):
+                if os.path.exists(p):
+                    set_flag(p, FS_IMMUTABLE_FL, False)
+                    os.unlink(p)
+                    n += 1
+            log("%s: removed old seed %s (keeping the newest %d)" % (os.path.basename(d), os.path.basename(raw), keep))
+    for name in os.listdir(d):
+        if name.endswith(".raw.part"):
+            p = os.path.join(d, name)
+            try:
+                if now - os.stat(p).st_mtime > PART_STALE_SEC:
+                    os.unlink(p)
+                    log("%s: removed abandoned %s" % (os.path.basename(d), name))
+                    n += 1
+            except OSError:
+                pass
+    return n
 
 
 def node_dirs(root):
@@ -103,10 +157,12 @@ def released(d):
     return os.path.exists(os.path.join(d, ".released"))
 
 
-def lock_node(d):
+def lock_node(d, now=None):
     """Bring a node dir to the locked state. Returns the number of changes."""
     if released(d):
         return 0
+    if not is_journal_dir(d):
+        return lock_seeds(d, time.time() if now is None else now)
     n = 0
     jd = J.seg_dir(d)
     n += set_flag(jd, FS_APPEND_FL, True)
@@ -156,9 +212,14 @@ def fold_locked(d, window_sec, now):
 def heartbeat(d, window_sec, now):
     p = os.path.join(d, "store.json")
     tmp = p + ".tmp"
+    hb = {"locked": not released(d), "time": now, "host": os.uname().nodename}
+    if is_journal_dir(d):
+        hb["window_sec"] = window_sec
+    else:
+        hb["seeds"] = [{"file": os.path.basename(raw), "time": t, "locked": immutable(raw)}
+                       for t, raw, _m in S.seeds(d)]
     with open(tmp, "w") as f:
-        json.dump({"locked": not released(d), "window_sec": window_sec, "time": now,
-                   "host": os.uname().nodename}, f)
+        json.dump(hb, f)
     os.replace(tmp, p)
 
 
@@ -172,10 +233,10 @@ def run(root, window_sec, interval=5, fold_every=60, once=False, clock=time.time
             try:
                 if released(d):
                     continue
-                n = lock_node(d)
+                n = lock_node(d, now)
                 if n:
                     log("%s: locked %d item(s)" % (name, n))
-                if now - last_fold.get(d, 0) >= fold_every:
+                if is_journal_dir(d) and now - last_fold.get(d, 0) >= fold_every:
                     last_fold[d] = now
                     t = fold_locked(d, window_sec, now)
                     if t:
@@ -191,6 +252,15 @@ def run(root, window_sec, interval=5, fold_every=60, once=False, clock=time.time
 def check(root):
     bad = 0
     for d in node_dirs(root):
+        if not is_journal_dir(d):
+            sd = S.seeds(d)
+            open_ = [os.path.basename(r) for _t, r, _m in sd if not immutable(r)]
+            state = "released" if released(d) else (
+                "UNLOCKED: " + ", ".join(open_) if open_ else ("LOCKED" if sd else "NO SEED"))
+            bad += bool(open_) and not released(d)
+            print("%-12s %s  (%d seed(s)%s)" % (os.path.basename(d), state, len(sd),
+                  ", newest %s" % time.strftime("%Y-%m-%d %H:%M", time.localtime(sd[-1][0])) if sd else ""))
+            continue
         segs = J.segments(d)
         issues = []
         if not get_flags(J.seg_dir(d)) & FS_APPEND_FL:
@@ -213,6 +283,13 @@ def release(root, node):
     if not is_node_dir(d):
         raise SystemExit("%s is not a node dir" % d)
     open(os.path.join(d, ".released"), "w").close()
+    if not is_journal_dir(d):
+        for _t, raw, meta in S.seeds(d):
+            for p in (raw, meta):
+                if os.path.exists(p):
+                    set_flag(p, FS_IMMUTABLE_FL, False)
+        print("%s released: no longer guarded; it can be removed" % node)
+        return
     set_flag(J.seg_dir(d), FS_APPEND_FL, False)
     for p in J.segments(d):
         set_flag(p, FS_IMMUTABLE_FL, False)

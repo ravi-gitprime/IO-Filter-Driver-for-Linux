@@ -46,6 +46,7 @@ import time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import rkjournal as J  # noqa: E402
 import rkpit  # noqa: E402
+import rkseed as K  # noqa: E402
 
 TOTAL = 5
 
@@ -147,6 +148,16 @@ def local_ip_towards(host):
     return f[f.index("src") + 1]
 
 
+def answers(ip):
+    """Does the node still answer ping? (no ping binary: cannot tell -> False,
+    the MAC check on the host still guards against two live copies)"""
+    try:
+        return subprocess.run(["ping", "-c2", "-W1", ip], capture_output=True, timeout=10).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        log("cannot ping %s; relying on the host's MAC check" % ip)
+        return False
+
+
 def pick_point(nd, seq, at):
     pts = J.checkpoints(nd)
     if not pts:
@@ -173,7 +184,7 @@ def main():
     g.add_argument("--at", type=float)
     ap.add_argument("--vmid", type=int)
     ap.add_argument("--storage", default="local-lvm")
-    ap.add_argument("--bridge", default="vmbr0")
+    ap.add_argument("--bridge", help="default: the seed VM's bridge, else vmbr0")
     ap.add_argument("--journal", default="/replication/_kvmdr/rkcdp")
     ap.add_argument("--progress")
     ap.add_argument("--force", action="store_true")
@@ -187,15 +198,34 @@ def main():
     started = False
     try:
         # 1 check
-        pg.step(1, "checking recovery points for %s" % a.node)
-        seq, t = pick_point(nd, a.seq, a.at)
-        pg.d["point"] = {"seq": seq, "time": t}
-        node = load_json(os.path.join(nd, "node.json")) if os.path.exists(os.path.join(nd, "node.json")) else {}
-        st_path = os.path.join(nd, "status.json")
-        if os.path.exists(st_path) and not a.force:
-            age = time.time() - load_json(st_path).get("time", 0)
-            if age < a.stale_sec:
-                raise RuntimeError("%s reported alive %.0fs ago; use --force to rebuild anyway" % (a.node, age))
+        seed = None if os.path.exists(os.path.join(nd, "base.raw")) else K.latest(nd)
+        if seed is None and not os.path.exists(os.path.join(nd, "base.raw")):
+            raise RuntimeError("%s has no seed in %s" % (a.node, nd))
+        if seed:
+            pg.step(1, "checking the seed of %s" % a.node)
+            t, seed_raw, seed_meta = seed
+            meta = K.load_json(seed_meta, {}) or {}
+            vm = meta.get("vm") or {}
+            node = {"mem_mb": vm.get("mem_mb"), "cpus": vm.get("cpus"), "macs": vm.get("macs") or {},
+                    "firmware": vm.get("firmware", "efi"), "ips": meta.get("ips") or []}
+            if not a.bridge and vm.get("bridge"):
+                a.bridge = vm["bridge"]
+            seq = None
+            pg.d["seed"] = {"file": os.path.basename(seed_raw), "time": meta.get("time", t)}
+            alive = [ip for ip in node["ips"][:1] if answers(ip)]
+            if alive and not a.force:
+                raise RuntimeError("%s still answers on %s; stop it first or use --force" % (a.node, alive[0]))
+        else:
+            pg.step(1, "checking recovery points for %s" % a.node)
+            seq, t = pick_point(nd, a.seq, a.at)
+            pg.d["point"] = {"seq": seq, "time": t}
+            node = load_json(os.path.join(nd, "node.json")) if os.path.exists(os.path.join(nd, "node.json")) else {}
+            st_path = os.path.join(nd, "status.json")
+            if os.path.exists(st_path) and not a.force:
+                age = time.time() - load_json(st_path).get("time", 0)
+                if age < a.stale_sec:
+                    raise RuntimeError("%s reported alive %.0fs ago; use --force to rebuild anyway" % (a.node, age))
+        a.bridge = a.bridge or "vmbr0"
         mac = next(iter((node.get("macs") or {}).values()), None)
         if mac:
             out = ssh_script(a.host, a.user, f"""
@@ -207,17 +237,23 @@ done; true""", timeout=60)
                 raise RuntimeError("VM %s with %s's MAC (%s) is still running on %s - stop it first, "
                                    "or two copies of the node will be live" % (",".join(live), a.node, mac, a.host))
 
-        # 2 serve the point
-        pg.step(2, "serving point seq %d (%s) over NBD" % (seq, time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(t or 0))))
+        # 2 serve the seed / point
         port = {}
         ready = threading.Event()
-        th = threading.Thread(target=rkpit.serve, daemon=True,
-                              args=(nd, seq, "0.0.0.0", 0, lambda p: (port.update(p=p), ready.set()), stop))
+        if seed:
+            pg.step(2, "serving the seed of %s over NBD" % time.strftime("%Y-%m-%d %H:%M", time.localtime(pg.d["seed"]["time"])))
+            th = threading.Thread(target=rkpit.serve_seed, daemon=True,
+                                  args=(seed_raw, a.node, "0.0.0.0", 0, lambda p: (port.update(p=p), ready.set()), stop))
+            size = os.path.getsize(seed_raw)
+        else:
+            pg.step(2, "serving point seq %d (%s) over NBD" % (seq, time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(t or 0))))
+            th = threading.Thread(target=rkpit.serve, daemon=True,
+                                  args=(nd, seq, "0.0.0.0", 0, lambda p: (port.update(p=p), ready.set()), stop))
+            size = os.path.getsize(os.path.join(nd, "base.raw"))
         th.start()
         if not ready.wait(120):
             raise RuntimeError("NBD export did not come up")
         me = local_ip_towards(a.host)
-        size = os.path.getsize(os.path.join(nd, "base.raw"))
 
         # 3 create the VM with an empty volume behind alloc-track
         mem = int(node.get("mem_mb") or 4096)
@@ -250,7 +286,7 @@ echo PATH=$(pvesm path {a.storage}:vm-$V-disk-0)
         ssh_script(a.host, a.user, "qm set %s --args %s >/dev/null" % (vmid, json.dumps(qargs)), timeout=60)
 
         # 4 boot
-        pg.step(4, "starting VM %s from the point (no copy first)" % vmid)
+        pg.step(4, "starting VM %s from the %s (no copy first)" % (vmid, "seed" if seed else "point"))
         ssh_script(a.host, a.user, "qm start %s" % vmid, timeout=300)
         started = True
         job = "rkcdp-stream"
@@ -301,7 +337,9 @@ PVE::QemuConfig->lock_config($v, sub {{
   $c->{{boot}} = "order=scsi0";
   PVE::QemuConfig->write_config($v, $c);
 }});'""", timeout=60)
-        pg.done("%s rebuilt as VM %s on %s from point seq %d; fully local" % (a.node, vmid, a.host, seq))
+        pg.done("%s rebuilt as VM %s on %s from %s; fully local" % (
+            a.node, vmid, a.host, "the seed of %s" % time.strftime("%Y-%m-%d %H:%M", time.localtime(pg.d["seed"]["time"]))
+            if seed else "point seq %d" % seq))
         return 0
     except Exception as e:
         if started and vmid:
