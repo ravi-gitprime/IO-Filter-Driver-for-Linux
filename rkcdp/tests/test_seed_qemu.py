@@ -120,6 +120,8 @@ def run(style):
             pass
         left = [n for n in os.listdir(nd) if n.endswith(".part") or n.endswith(".raw")]
         assert not left, left
+        assert not [j for j in mon("query-jobs") if j["id"] == T.JOB], "failed seed left its job running"
+        assert not [n for n in mon("query-named-block-nodes") if n["node-name"] == T.TARGET]
         # the job may still run in QEMU (the host died, not QEMU); the next seed clears it
 
         # --- the real seed, guest writing throughout

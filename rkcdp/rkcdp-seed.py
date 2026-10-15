@@ -220,13 +220,11 @@ def run_backup(mon, src, part, size, progress, poll=2.0, clock=time.time, sleep=
                 last = pct
             sleep(poll)
     finally:
+        # failure or Ctrl-C: stop QEMU writing (a running job keeps the file
+        # and its space even after the .part is deleted), then remove it
         try:
-            mon("job-dismiss", id=JOB)
-        except Exception:
-            pass
-        try:
-            mon("blockdev-del", **{"node-name": TARGET})
-        except Exception:
+            clear_leftover(mon)
+        except BaseException:
             pass
     return t0
 
