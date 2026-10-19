@@ -302,7 +302,7 @@ echo PATH=$(pvesm path $VOL)
                  "-drive file.file.filename=%s,if=none,id=drive-rk0,format=alloc-track,"
                  "file.driver=raw,backing=rkcdp-src,auto-remove=on,cache=none,aio=native "
                  "-device virtio-scsi-pci,id=rkscsi "
-                 "-device scsi-hd,bus=rkscsi.0,channel=0,scsi-id=0,lun=0,drive=drive-rk0,id=rk0,bootindex=100"
+                 "-device scsi-hd,bus=rkscsi.0,channel=0,scsi-id=0,lun=0,drive=drive-rk0,id=rk0,bootindex=1"
                  % (me, port["p"], a.node, path))
         ssh_script(a.host, a.user, "qm set %s --args %s >/dev/null" % (vmid, json.dumps(qargs)), timeout=60)
 
