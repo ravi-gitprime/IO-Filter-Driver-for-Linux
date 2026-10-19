@@ -258,7 +258,7 @@ done; true""", timeout=60)
         port = {}
         ready = threading.Event()
         if seed:
-            pg.step(2, "serving the seed of %s over NBD" % time.strftime("%Y-%m-%d %H:%M", time.localtime(pg.d["seed"]["time"])))
+            pg.step(2, "serving the seed over NBD")   # the UI shows the seed time in the viewer's zone
             th = threading.Thread(target=rkpit.serve_seed, daemon=True,
                                   args=(seed_raw, a.node, "0.0.0.0", 0, lambda p: (port.update(p=p), ready.set()), stop))
             size = os.path.getsize(seed_raw)
@@ -365,7 +365,7 @@ PVE::QemuConfig->lock_config($v, sub {{
   PVE::QemuConfig->write_config($v, $c);
 }});'""", timeout=60)
         pg.done("%s rebuilt as VM %s on %s from %s; fully local" % (
-            a.node, vmid, a.host, "the seed of %s" % time.strftime("%Y-%m-%d %H:%M", time.localtime(pg.d["seed"]["time"]))
+            a.node, vmid, a.host, "its seed"
             if seed else "point seq %d" % seq))
         return 0
     except Exception as e:
