@@ -269,12 +269,16 @@ V={vmid_expr}
 test -n "$V" || {{ echo "no free vmid" >&2; exit 3; }}
 qm create $V --name {a.node} --memory {mem} --cores {cpus} --cpu host --ostype l26 \
   --scsihw virtio-scsi-pci --net0 {net} --agent enabled=1 {bios} >/dev/null
-pvesm alloc {a.storage} $V vm-$V-disk-0 {(size + 1023) // 1024} >/dev/null
+# no fixed name: a UEFI VM's efidisk already took vm-$V-disk-0 (19 Oct);
+# pvesm picks the next free one and prints it
+VOL=$(pvesm alloc {a.storage} $V '' {(size + 1023) // 1024} | sed -n "s/.*successfully created '\\([^']*\\)'.*/\\1/p")
+test -n "$VOL" || {{ echo "pvesm alloc gave no volume name" >&2; exit 4; }}
 echo VMID=$V
-echo PATH=$(pvesm path {a.storage}:vm-$V-disk-0)
+echo VOL=$VOL
+echo PATH=$(pvesm path $VOL)
 """, timeout=300)
         kv = dict(ln.split("=", 1) for ln in out.splitlines() if "=" in ln)
-        vmid, path = kv["VMID"], kv["PATH"]
+        vmid, path, vol = kv["VMID"], kv["PATH"], kv["VOL"]
         pg.d["vmid"] = vmid
         qargs = ("-blockdev driver=nbd,node-name=rkcdp-src,server.type=inet,server.host=%s,"
                  "server.port=%d,export=%s,read-only=on,reconnect-delay=30 "
@@ -333,7 +337,7 @@ my $v = {vmid};
 PVE::QemuConfig->lock_config($v, sub {{
   my $c = PVE::QemuConfig->load_config($v);
   delete $c->{{args}};
-  $c->{{scsi0}} = "{a.storage}:vm-$v-disk-0,discard=on";
+  $c->{{scsi0}} = "{vol},discard=on";
   $c->{{boot}} = "order=scsi0";
   PVE::QemuConfig->write_config($v, $c);
 }});'""", timeout=60)
