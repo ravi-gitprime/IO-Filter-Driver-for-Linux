@@ -113,13 +113,30 @@ def sh(cmd, check=True, timeout=None):
     return r
 
 
+def _errors(text):
+    """The useful lines of a host's output: perl's locale warnings (the ssh
+    session forwards LC_CTYPE=UTF-8) are dropped, every other line is kept."""
+    keep, skipping = [], False
+    for ln in (text or "").splitlines():
+        if ln.startswith("perl: warning:"):
+            skipping = "Please check" in ln
+            continue
+        if skipping and (ln.startswith("\t") or ln.startswith("    are supported")):
+            continue
+        skipping = False
+        if ln.strip():
+            keep.append(ln.rstrip())
+    return "\n".join(keep)
+
+
 def ssh_script(host, user, script, timeout=600):
-    b = base64.b64encode(script.encode()).decode()
+    b = base64.b64encode(("export LC_ALL=C.UTF-8 LANG=C.UTF-8\n" + script).encode()).decode()
     cmd = ("ssh -o StrictHostKeyChecking=no -o BatchMode=yes -o ConnectTimeout=10 "
            "%s@%s 'echo %s | base64 -d | bash'" % (user, host, b))
     r = subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=timeout)
     if r.returncode != 0:
-        raise RuntimeError("host script failed rc=%d: %s" % (r.returncode, (r.stderr or r.stdout).strip()[-800:]))
+        msg = _errors(r.stderr) or _errors(r.stdout)
+        raise RuntimeError("host script failed rc=%d: %s" % (r.returncode, msg[-3000:]))
     return r.stdout
 
 
@@ -291,7 +308,13 @@ echo PATH=$(pvesm path $VOL)
 
         # 4 boot
         pg.step(4, "starting VM %s from the %s (no copy first)" % (vmid, "seed" if seed else "point"))
-        ssh_script(a.host, a.user, "qm start %s" % vmid, timeout=300)
+        # qm start reports only "QEMU exited with code 1"; QEMU's own message
+        # is in the task log, so print that on failure
+        ssh_script(a.host, a.user, f"""qm start {vmid} && exit 0
+echo "--- task log of the failed start:" >&2
+U=$(pvenode task list --vmid {vmid} --typefilter qmstart --limit 1 --output-format json | python3 -c 'import json,sys; t=json.load(sys.stdin); print(t[0]["upid"] if t else "")')
+test -n "$U" && pvenode task log "$U" >&2
+exit 1""", timeout=300)
         started = True
         job = "rkcdp-stream"
         mon(a.host, a.user, vmid, "block-stream", {"job-id": job, "device": "drive-rk0"})
