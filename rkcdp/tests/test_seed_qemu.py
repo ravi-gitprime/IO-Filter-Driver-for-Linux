@@ -54,8 +54,8 @@ def vm(tmp, style):
     src = os.path.join(tmp, "disk.raw")
     rnd = random.Random(7)
     with open(src, "wb") as f:
-        for _ in range(SIZE >> 20):
-            f.write(rnd.randbytes(1 << 19) + bytes(1 << 19))
+        for i in range(SIZE >> 20):             # data, then 3 MiB of zeros, like a real disk's free space
+            f.write(rnd.randbytes(1 << 20) if i % 4 == 0 else bytes(1 << 20))
     sock = os.path.join(tmp, "qmp.sock")
     if style == "drive":
         disk = ["-drive", "file=%s,if=none,id=drive-scsi0,format=raw,cache=none,aio=native" % src,
@@ -109,7 +109,7 @@ def run(style):
         def flaky(cmd, **a):
             if cmd == "query-jobs":
                 calls["n"] += 1
-                if calls["n"] == 3:
+                if calls["n"] == 2:          # 1st is clear_leftover, 2nd is the first poll
                     raise Boom("lost the host mid-copy")
             return mon(cmd, **a)
         try:
@@ -172,11 +172,13 @@ def run(style):
         meta = S.load_json(final[:-4] + ".json")
         assert meta["file"] == os.path.basename(final) and meta["size"] == SIZE and meta["vm"] == {"mem_mb": 1}
         assert [s[1] for s in S.seeds(nd)] == [final]
+        used = os.stat(final).st_blocks * 512
+        assert used < SIZE // 2, "seed not sparse: %d of %d bytes allocated" % (used, SIZE)
         assert not [n for n in os.listdir(nd) if n.endswith(".part")]
         assert not [j for j in mon("query-jobs") if j["id"] == T.JOB]
         assert not [n for n in mon("query-named-block-nodes") if n["node-name"] == T.TARGET]
         print("ok %-8s seed == disk at job start; %d guest writes (%d MiB of blocks) landed during the copy; "
-              "failed seed left nothing" % (style, before["writes_during"], changed >> 4))
+              "failed seed left nothing; %d of %d MiB allocated" % (style, before["writes_during"], changed >> 4, used >> 20, SIZE >> 20))
     finally:
         try:
             mon("quit")

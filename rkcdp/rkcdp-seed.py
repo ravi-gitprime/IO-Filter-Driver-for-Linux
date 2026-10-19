@@ -189,8 +189,11 @@ def clear_leftover(mon):
 def run_backup(mon, src, part, size, progress, poll=2.0, clock=time.time, sleep=time.sleep):
     """Point-in-time copy of node `src` into the (existing, sized) file `part`."""
     clear_leftover(mon)
+    # zero blocks become holes as they are written (detect-zeroes=unmap): the
+    # seed is sparse from the start, with no second pass over the share
     mon("blockdev-add", **{"node-name": TARGET, "driver": "raw",
-                           "file": {"driver": "file", "filename": part}})
+                           "detect-zeroes": "unmap", "discard": "unmap",
+                           "file": {"driver": "file", "filename": part, "discard": "unmap"}})
     try:
         mon("blockdev-backup", **{"job-id": JOB, "device": src, "target": TARGET,
                                   "sync": "full", "auto-dismiss": False})
@@ -245,9 +248,6 @@ def take_seed(nd, mon, sh, key, size, info, progress, clock=time.time, sleep=tim
         progress("finish", 100, "syncing to storage")
         meta = dict(info, time=t_point, size=size, file=os.path.basename(final))
         S.write_json(os.path.join(nd, "seed-%d.json" % t), meta)
-        # zeros become holes (fallocate -d; a no-op where the share cannot punch)
-        progress("finish", 100, "making it sparse")
-        sh("fallocate -d %s 2>/dev/null || true" % part)
         sh("set -e; sync %s; mv -n %s %s; test -f %s" % (part, part, final, final))
     except BaseException:
         try:
