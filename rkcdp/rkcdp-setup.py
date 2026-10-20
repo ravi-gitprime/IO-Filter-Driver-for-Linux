@@ -1,25 +1,30 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0
 """
-rkcdp-setup - single-file installer for linux_rkcdp on a KVMDR manager.
+rkcdp-setup - single-file installer for KVMDR Manager Recovery (seed-only).
 
-Everything it needs is embedded at build time (assets/):
-  dm-cdp.ko, rkcdpd, rkcdp-rebuild, rkcdp-firstboot.sh, systemd units,
-  initramfs hook + local-top script, udev rule.
+Embedded at build time (assets/): rkcdp-seed, rkcdp-rebuild, rkcdp-pit
+(Nuitka standalone dirs) and VERSION.json.
 
-  rkcdp-setup            install/upgrade (idempotent), regenerate initramfs
+  rkcdp-setup            install/upgrade (idempotent)
   rkcdp-setup --check    report what is installed, exit 1 if incomplete
-  rkcdp-setup --remove   remove hook/units/binaries (module stays until reboot)
+  rkcdp-setup --remove   remove the tools
   rkcdp-setup --version  the build it carries (manager VERSION + git commit)
   rkcdp-setup --force    install even over a newer installed build
+
+Seed-only (20 Oct 2026, Ravi): no dm-cdp, no rkcdpd. Install removes what
+earlier builds left behind: the dm-cdp module, the initramfs hook that
+wrapped the root disk, the udev rule, rkcdpd and its unit. A node that is
+wrapped now boots unwrapped from its next boot (the boot config uses
+UUIDs; install refuses if anything names /dev/mapper/rkcdp*).
 
 The installed build is recorded in /opt/rkcdp/VERSION.json; an older
 rkcdp-setup refuses to overwrite a newer install (20 Oct 2026: scrub ran a
 stale rkcdp-setup on mastercut and put old binaries into the image).
 
-Run once on mastercut (kvmdr-scrub calls it) so every image boots with dm-cdp
-under the root disk; run again on a live node to upgrade the userspace.
+Run on mastercut (kvmdr-scrub calls it); run again on a live node to upgrade.
 """
+import glob
 import json
 import os
 import shutil
@@ -29,24 +34,31 @@ import sys
 import rkver
 
 ASSETS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets")
-KVER = os.uname().release
 JOURNAL_DEFAULT = "/replication/_kvmdr/rkcdp"
-
-FILES = [
-    # (asset name,                 destination,                                            mode)
-    ("dm-cdp.ko",                  f"/lib/modules/{KVER}/extra/dm-cdp.ko",                 0o644),
-    ("rkcdpd.service",             "/etc/systemd/system/rkcdpd.service",                    0o644),
-    ("hook",                       "/etc/initramfs-tools/hooks/rkcdp",                      0o755),
-    ("local-top",                  "/etc/initramfs-tools/scripts/local-top/rkcdp",          0o755),
-    ("99-rkcdp.rules",             "/etc/udev/rules.d/99-rkcdp.rules",                      0o644),
-]
 # Nuitka standalone programs: assets/<p>.dist -> /opt/rkcdp/<p>.dist,
 # /opt/rkcdp/<p> is a symlink to <p>.dist/<p> (callers keep using /opt/rkcdp/<p>).
-PROGS = ["rkcdpd", "rkcdp-rebuild", "rkcdp-seed", "rkcdp-pit"]
+PROGS = ["rkcdp-seed", "rkcdp-rebuild", "rkcdp-pit"]
 OPT = "/opt/rkcdp"
 CONF_DIR = "/etc/rkcdp"
 CONF = f"{CONF_DIR}/rkcdp.conf"
 INSTALLED = f"{OPT}/VERSION.json"
+
+# Everything dm-cdp / rkcdpd / the journal era installed. Removed on install.
+LEGACY_FILES = [
+    "/etc/initramfs-tools/hooks/rkcdp",
+    "/etc/initramfs-tools/scripts/local-top/rkcdp",
+    "/etc/udev/rules.d/99-rkcdp.rules",
+    "/etc/modprobe.d/dm-cdp.conf",
+    f"{CONF_DIR}/initramfs.conf",
+    "/etc/systemd/system/rkcdpd.service",
+    "/etc/systemd/system/rkcdp-applier.service",
+    "/etc/systemd/system/rkcdp-firstboot.service",
+    "/opt/rkcdp/rkcdp-firstboot.sh",
+    "/opt/rkcdp/rkcdpd", "/opt/rkcdp/rkcdpd.py", "/opt/rkcdp/rkcdp-applier", "/opt/rkcdp/rkcdp-applier.py",
+    "/opt/rkcdp/rkcdp-rebuild.py", "/opt/rkcdp/dmcdp.py",
+]
+LEGACY_DIRS = ["/etc/systemd/system/rkcdpd.service.d", "/opt/rkcdp/rkcdpd.dist"]
+BOOT_CONFIG = ["/etc/fstab", "/etc/default/grub", "/boot/grub/grub.cfg", "/etc/crypttab"]
 
 
 def embedded_version():
@@ -72,17 +84,6 @@ def sh(cmd, check=True):
     return r
 
 
-def install_file(asset, dst, mode):
-    src = os.path.join(ASSETS, asset)
-    if not os.path.exists(src):
-        raise SystemExit(f"rkcdp-setup: embedded asset missing: {asset}")
-    os.makedirs(os.path.dirname(dst), exist_ok=True)
-    tmp = dst + ".new"
-    shutil.copyfile(src, tmp)
-    os.chmod(tmp, mode)
-    os.replace(tmp, dst)          # atomic; safe over a running binary
-
-
 def install_prog(prog):
     src = os.path.join(ASSETS, f"{prog}.dist")
     if not os.path.isdir(src):
@@ -95,7 +96,7 @@ def install_prog(prog):
     shutil.copytree(src, new, symlinks=True)
     os.chmod(f"{new}/{prog}", 0o755)
     if os.path.isdir(dst):
-        os.rename(dst, old)       # a running daemon keeps its open files
+        os.rename(dst, old)       # a running program keeps its open files
     os.rename(new, dst)
     shutil.rmtree(old, ignore_errors=True)
     link, tmp = f"{OPT}/{prog}", f"{OPT}/{prog}.lnk"
@@ -105,11 +106,38 @@ def install_prog(prog):
     os.replace(tmp, link)         # atomic; replaces an old onefile binary too
 
 
-def root_disk():
-    src = sh("findmnt -n -o SOURCE /").stdout.strip()
-    name = os.path.basename(os.path.realpath(src))
-    parent = os.path.realpath(f"/sys/class/block/{name}/..")
-    return "/dev/" + os.path.basename(parent) if os.path.basename(parent) != "block" else src
+def dm_cdp_modules():
+    return sorted(glob.glob("/lib/modules/*/extra/dm-cdp.ko"))
+
+
+def boot_config_names_rkcdp():
+    hits = []
+    for p in BOOT_CONFIG:
+        try:
+            with open(p, errors="replace") as f:
+                if "/dev/mapper/rkcdp" in f.read():
+                    hits.append(p)
+        except OSError:
+            pass
+    return hits
+
+
+def remove_dm_cdp():
+    """Remove dm-cdp and rkcdpd. Returns True if the initramfs must be rebuilt."""
+    sh("systemctl disable --now rkcdpd rkcdp-applier rkcdp-firstboot >/dev/null 2>&1", check=False)
+    hook = os.path.exists("/etc/initramfs-tools/scripts/local-top/rkcdp")
+    mods = dm_cdp_modules()
+    for p in LEGACY_FILES + mods:
+        if os.path.lexists(p):
+            os.remove(p)
+            print(f"rkcdp-setup: removed {p}")
+    for d in LEGACY_DIRS:
+        if os.path.isdir(d):
+            shutil.rmtree(d)
+            print(f"rkcdp-setup: removed {d}")
+    if mods:
+        sh("depmod -a")
+    return hook or bool(mods)
 
 
 def do_install(journal, force=False):
@@ -122,104 +150,70 @@ def do_install(journal, force=False):
             raise SystemExit("rkcdp-setup: installed %s (%s) is newer than or not comparable with this "
                              "build %s (%s); refusing (--force to override)"
                              % (cur.get("version"), cur.get("commit"), new.get("version"), new.get("commit")))
+    hits = boot_config_names_rkcdp()
+    if hits:
+        # unwrapping would leave the next boot looking for a device that no longer exists
+        raise SystemExit("rkcdp-setup: %s name /dev/mapper/rkcdp*; switch them to UUID= first, nothing changed"
+                         % ", ".join(hits))
     print("rkcdp-setup: installing %s (%s)%s" % (new.get("version"), new.get("commit"),
           "" if not cur else ", replacing %s (%s)" % (cur.get("version"), cur.get("commit"))))
-    sh("apt-get install -y -q kpartx dmsetup >/dev/null 2>&1", check=False)
 
-    for asset, dst, mode in FILES:
-        install_file(asset, dst, mode)
     for prog in PROGS:
         install_prog(prog)
-    # leftovers from earlier builds
-    for p in ("/etc/systemd/system/rkcdp-applier.service", "/opt/rkcdp/rkcdp-applier",
-              "/etc/systemd/system/rkcdp-firstboot.service", "/opt/rkcdp/rkcdp-firstboot.sh"):
-        if os.path.exists(p):
-            os.remove(p)
-    for p in ("/opt/rkcdp/rkcdpd.py", "/opt/rkcdp/rkcdp-rebuild.py", "/opt/rkcdp/dmcdp.py",
-              "/opt/rkcdp/rkcdp-applier.py"):
-        if os.path.exists(p):
-            os.remove(p)
+    rebuild_initrd = remove_dm_cdp()
 
     os.makedirs(CONF_DIR, exist_ok=True)
-    with open(f"{CONF_DIR}/initramfs.conf", "w") as f:
-        f.write("DM_NAME=rkcdp\n")
-    os.makedirs("/etc/modprobe.d", exist_ok=True)
-    with open("/etc/modprobe.d/dm-cdp.conf", "w") as f:
-        f.write("options dm-cdp ring_mb=1024\n")
-    os.makedirs("/etc/initramfs-tools/conf.d", exist_ok=True)
-    with open("/etc/initramfs-tools/conf.d/resume", "w") as f:
-        f.write("RESUME=none\n")
     if not os.path.exists(CONF):
         with open(CONF, "w") as f:
-            json.dump({"dm_name": "rkcdp", "journal": journal, "cycle_sec": 1.0,
-                       "base_copy_mbps": 15, "seed_required": True}, f, indent=1)
+            json.dump({"journal": journal}, f, indent=1)
             f.write("\n")
 
-    # cgroup read cap on the disk rkcdpd reads (works with any I/O scheduler)
-    dev = root_disk()
-    os.makedirs("/etc/systemd/system/rkcdpd.service.d", exist_ok=True)
-    with open("/etc/systemd/system/rkcdpd.service.d/io.conf", "w") as f:
-        f.write(f"[Service]\nIOReadBandwidthMax={dev} 20M\n")
-
-    os.makedirs(OPT, exist_ok=True)
     with open(INSTALLED + ".new", "w") as f:
         json.dump(new, f)
         f.write("\n")
     os.replace(INSTALLED + ".new", INSTALLED)
 
-    sh("depmod -a")
-    sh("update-initramfs -u")
+    if rebuild_initrd:
+        sh("update-initramfs -u -k all")
     sh("systemctl daemon-reload")
-    sh("systemctl disable rkcdp-applier rkcdp-firstboot >/dev/null 2>&1", check=False)
-    # rkcdpd is NOT enabled here: setup's seed stage starts it once the node
-    # has its identity and its replica is seeded. An already-running daemon
-    # (upgrade on a live node) is restarted in place.
-    if sh("systemctl is-active rkcdpd", check=False).stdout.strip() == "active":
-        sh("systemctl restart rkcdpd", check=False)
-        print("rkcdp-setup: upgraded, rkcdpd restarted")
-    else:
-        sh("systemctl disable rkcdpd >/dev/null 2>&1", check=False)
-        print("rkcdp-setup: installed. dm-cdp wraps the root disk from the next boot; rkcdpd starts after seeding.")
+    wrapped = root_wrapped()
+    print("rkcdp-setup: installed %s." % ", ".join(PROGS)
+          + (" dm-cdp removed; the root disk boots unwrapped from the next boot." if wrapped else ""))
+
+
+def root_wrapped():
+    return sh("findmnt -n -o SOURCE /", check=False).stdout.strip().startswith("/dev/mapper/rkcdp")
 
 
 def do_check():
     ok = True
+
     def line(label, good, detail=""):
         nonlocal ok
         ok = ok and good
-        print(f"  {label:<18}{'ok' if good else 'MISSING'}  {detail}")
+        print(f"  {label:<18}{'ok' if good else 'BAD'}  {detail}")
     cur = installed_version()
-    print(f"  {'installed build':<18}" + ("%s (%s)" % (cur.get("version"), cur.get("commit")) if cur else "unknown (no VERSION.json)"))
-    line("module", os.path.exists(f"/lib/modules/{KVER}/extra/dm-cdp.ko"), KVER)
-    line("initramfs hook", os.path.exists("/etc/initramfs-tools/scripts/local-top/rkcdp"))
-    n = sh(f"lsinitramfs /boot/initrd.img-{KVER} 2>/dev/null | grep -c dm-cdp.ko", check=False).stdout.strip()
-    line("module in initrd", n not in ("", "0"))
-    line("daemon binary", os.path.exists("/opt/rkcdp/rkcdpd"))
-    en = sh("systemctl is-enabled rkcdpd 2>/dev/null", check=False).stdout.strip()
-    print(f"  {'rkcdpd unit':<18}{en or 'absent'}  (enabled by the seed stage)")
-    wrapped = sh("findmnt -n -o SOURCE /", check=False).stdout.strip().startswith("/dev/mapper/rkcdp")
-    print(f"  {'root wrapped':<18}{'yes' if wrapped else 'no (takes effect at next boot)'}")
+    line("installed build", bool(cur), "%s (%s)" % (cur.get("version"), cur.get("commit")) if cur else "no VERSION.json")
+    for prog in PROGS:
+        line(prog, os.path.exists(f"{OPT}/{prog}"))
+    left = [p for p in LEGACY_FILES + dm_cdp_modules() if os.path.lexists(p)] + [d for d in LEGACY_DIRS if os.path.isdir(d)]
+    line("dm-cdp/rkcdpd", not left, "absent" if not left else "left: " + ", ".join(left))
+    if root_wrapped():
+        print(f"  {'root wrapped':<18}yes  (unwrapped from the next boot)")
     return 0 if ok else 1
 
 
 def do_remove():
-    sh("systemctl disable --now rkcdpd >/dev/null 2>&1", check=False)
-    for _, dst, _ in FILES:
-        if dst.startswith(f"/lib/modules/"):
-            continue
-        if os.path.exists(dst):
-            os.remove(dst)
     for prog in PROGS:
         if os.path.lexists(f"{OPT}/{prog}"):
             os.remove(f"{OPT}/{prog}")
         shutil.rmtree(f"{OPT}/{prog}.dist", ignore_errors=True)
-    shutil.rmtree("/etc/systemd/system/rkcdpd.service.d", ignore_errors=True)
-    for p in ("/etc/udev/rules.d/99-rkcdp.rules", f"{CONF_DIR}/initramfs.conf"):
-        if os.path.exists(p):
-            os.remove(p)
-    sh("update-initramfs -u")
+    if os.path.exists(INSTALLED):
+        os.remove(INSTALLED)
+    if remove_dm_cdp():
+        sh("update-initramfs -u -k all")
     sh("systemctl daemon-reload")
-    print("rkcdp-setup: removed; root boots unwrapped from the next boot")
+    print("rkcdp-setup: removed")
 
 
 def main():

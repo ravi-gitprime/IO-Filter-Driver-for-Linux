@@ -1,12 +1,10 @@
 #!/bin/bash
-# Build rkcdp userspace as Nuitka standalone dirs into ./dist (dist/<prog>.dist/<prog>;
-# nothing extracted at run time, so no writes to the dm-cdp-tracked root on start),
-# then the single installer rkcdp-setup (onefile; runs once) with every asset embedded. Run on the build box after
-# `make` in the repo root (needs ../dm-cdp.ko).
+# Build the Manager Recovery tools (seed-only) as Nuitka standalone dirs into
+# ./dist (dist/<prog>.dist/<prog>; nothing extracted at run time), then the
+# single installer rkcdp-setup (onefile; runs once) with them embedded.
+# No dm-cdp module and no rkcdpd since 20 Oct 2026 (seed-only).
 set -euo pipefail
 cd "$(dirname "$0")"
-KO=${KO:-../dm-cdp.ko}
-[ -f "$KO" ] || { echo "dm-cdp.ko not found at $KO (run make in the repo root)"; exit 1; }
 mkdir -p dist
 # Build identity: the manager VERSION this is built for + the git commit
 # (-dirty if uncommitted changes). Every program and rkcdp-setup carries it.
@@ -18,19 +16,17 @@ git diff --quiet HEAD -- . || COMMIT="$COMMIT-dirty"
 BUILT=$(date -u +%Y-%m-%dT%H:%MZ)
 printf 'VERSION = "%s"\nCOMMIT = "%s"\nBUILT = "%s"\n' "$VER" "$COMMIT" "$BUILT" > _rkbuild.py
 echo "== version $VER ($COMMIT)"
-for prog in rkcdpd rkcdp-rebuild rkcdp-seed rkcdp-pit; do
+for prog in rkcdp-rebuild rkcdp-seed rkcdp-pit; do
     echo "== $prog"
     rm -rf "dist/$prog.dist"
     ionice -c3 nice -n19 python3 -m nuitka --standalone --output-dir=dist --output-filename=$prog \
-        --include-module=dmcdp --include-module=rkjournal --include-module=rkpit --include-module=rkseed --include-module=rkver --include-module=_rkbuild \
+        --include-module=rkjournal --include-module=rkpit --include-module=rkseed --include-module=rkver --include-module=_rkbuild \
         --assume-yes-for-downloads --remove-output "$prog.py"
 done
 echo "== assets"
 rm -rf assets && mkdir -p assets
-cp "$KO" assets/dm-cdp.ko
-cp -a dist/rkcdpd.dist dist/rkcdp-rebuild.dist dist/rkcdp-seed.dist dist/rkcdp-pit.dist assets/
-cp systemd/rkcdpd.service assets/
-cp initramfs/hook initramfs/local-top udev/99-rkcdp.rules assets/
+cp -a dist/rkcdp-rebuild.dist dist/rkcdp-seed.dist dist/rkcdp-pit.dist assets/
+rm -rf dist/rkcdpd.dist
 printf '{"version": "%s", "commit": "%s", "built": "%s"}\n' "$VER" "$COMMIT" "$BUILT" > assets/VERSION.json
 echo "== rkcdp-setup"
 ionice -c3 nice -n19 python3 -m nuitka --onefile --output-dir=dist --output-filename=rkcdp-setup \
