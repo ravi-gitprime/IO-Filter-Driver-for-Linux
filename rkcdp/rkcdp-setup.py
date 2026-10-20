@@ -10,6 +10,12 @@ Everything it needs is embedded at build time (assets/):
   rkcdp-setup            install/upgrade (idempotent), regenerate initramfs
   rkcdp-setup --check    report what is installed, exit 1 if incomplete
   rkcdp-setup --remove   remove hook/units/binaries (module stays until reboot)
+  rkcdp-setup --version  the build it carries (manager VERSION + git commit)
+  rkcdp-setup --force    install even over a newer installed build
+
+The installed build is recorded in /opt/rkcdp/VERSION.json; an older
+rkcdp-setup refuses to overwrite a newer install (20 Oct 2026: scrub ran a
+stale rkcdp-setup on mastercut and put old binaries into the image).
 
 Run once on mastercut (kvmdr-scrub calls it) so every image boots with dm-cdp
 under the root disk; run again on a live node to upgrade the userspace.
@@ -19,6 +25,8 @@ import os
 import shutil
 import subprocess
 import sys
+
+import rkver
 
 ASSETS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets")
 KVER = os.uname().release
@@ -38,6 +46,23 @@ PROGS = ["rkcdpd", "rkcdp-rebuild", "rkcdp-seed", "rkcdp-pit"]
 OPT = "/opt/rkcdp"
 CONF_DIR = "/etc/rkcdp"
 CONF = f"{CONF_DIR}/rkcdp.conf"
+INSTALLED = f"{OPT}/VERSION.json"
+
+
+def embedded_version():
+    try:
+        with open(os.path.join(ASSETS, "VERSION.json")) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {"version": "unknown", "commit": "unknown"}
+
+
+def installed_version():
+    try:
+        with open(INSTALLED) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return None
 
 
 def sh(cmd, check=True):
@@ -87,9 +112,18 @@ def root_disk():
     return "/dev/" + os.path.basename(parent) if os.path.basename(parent) != "block" else src
 
 
-def do_install(journal):
+def do_install(journal, force=False):
     if os.geteuid() != 0:
         raise SystemExit("rkcdp-setup: run as root")
+    new, cur = embedded_version(), installed_version()
+    if cur and not force:
+        kn, kc = rkver.key(new.get("version")), rkver.key(cur.get("version"))
+        if kn is None or kc is None or kn < kc:
+            raise SystemExit("rkcdp-setup: installed %s (%s) is newer than or not comparable with this "
+                             "build %s (%s); refusing (--force to override)"
+                             % (cur.get("version"), cur.get("commit"), new.get("version"), new.get("commit")))
+    print("rkcdp-setup: installing %s (%s)%s" % (new.get("version"), new.get("commit"),
+          "" if not cur else ", replacing %s (%s)" % (cur.get("version"), cur.get("commit"))))
     sh("apt-get install -y -q kpartx dmsetup >/dev/null 2>&1", check=False)
 
     for asset, dst, mode in FILES:
@@ -127,6 +161,12 @@ def do_install(journal):
     with open("/etc/systemd/system/rkcdpd.service.d/io.conf", "w") as f:
         f.write(f"[Service]\nIOReadBandwidthMax={dev} 20M\n")
 
+    os.makedirs(OPT, exist_ok=True)
+    with open(INSTALLED + ".new", "w") as f:
+        json.dump(new, f)
+        f.write("\n")
+    os.replace(INSTALLED + ".new", INSTALLED)
+
     sh("depmod -a")
     sh("update-initramfs -u")
     sh("systemctl daemon-reload")
@@ -148,6 +188,8 @@ def do_check():
         nonlocal ok
         ok = ok and good
         print(f"  {label:<18}{'ok' if good else 'MISSING'}  {detail}")
+    cur = installed_version()
+    print(f"  {'installed build':<18}" + ("%s (%s)" % (cur.get("version"), cur.get("commit")) if cur else "unknown (no VERSION.json)"))
     line("module", os.path.exists(f"/lib/modules/{KVER}/extra/dm-cdp.ko"), KVER)
     line("initramfs hook", os.path.exists("/etc/initramfs-tools/scripts/local-top/rkcdp"))
     n = sh(f"lsinitramfs /boot/initrd.img-{KVER} 2>/dev/null | grep -c dm-cdp.ko", check=False).stdout.strip()
@@ -182,6 +224,10 @@ def do_remove():
 
 def main():
     a = sys.argv[1:]
+    if a[:1] == ["--version"]:
+        e = embedded_version()
+        print("rkcdp-setup %s (%s)" % (e.get("version"), e.get("commit")))
+        return 0
     journal = JOURNAL_DEFAULT
     if "--journal" in a:
         journal = a[a.index("--journal") + 1]
@@ -190,7 +236,7 @@ def main():
     if "--remove" in a:
         do_remove()
         return 0
-    do_install(journal)
+    do_install(journal, force="--force" in a)
     return 0
 
 

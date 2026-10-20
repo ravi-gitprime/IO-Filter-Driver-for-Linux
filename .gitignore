@@ -11,3 +11,4 @@ tools/cdp-apply
 __pycache__/
 rkcdp/dist/
 rkcdp/assets/
+rkcdp/_rkbuild.py

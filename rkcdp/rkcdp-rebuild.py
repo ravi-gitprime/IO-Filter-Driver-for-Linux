@@ -384,4 +384,6 @@ PVE::QemuConfig->lock_config($v, sub {{
 
 
 if __name__ == "__main__":
+    import rkver
+    rkver.handle_argv("rkcdp-rebuild")
     sys.exit(main())

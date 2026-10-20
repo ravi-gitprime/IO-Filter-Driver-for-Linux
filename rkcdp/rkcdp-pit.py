@@ -8,4 +8,6 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import rkpit  # noqa: E402
 
 if __name__ == "__main__":
+    import rkver
+    rkver.handle_argv("rkcdp-pit")
     rkpit.main()

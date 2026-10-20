@@ -650,4 +650,6 @@ def main():
 
 
 if __name__ == "__main__":
+    import rkver
+    rkver.handle_argv("rkcdpd")
     main()
