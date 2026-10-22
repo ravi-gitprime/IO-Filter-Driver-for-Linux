@@ -258,6 +258,17 @@ def take_seed(nd, mon, sh, key, size, info, progress, clock=time.time, sleep=tim
     return final, t_point
 
 
+MANAGER_VERSION = os.environ.get("KVMDR_VERSION_FILE", "/opt/kvmdr/VERSION")
+
+
+def manager_version():
+    try:
+        with open(MANAGER_VERSION) as f:
+            return f.read().strip() or None
+    except OSError:
+        return None
+
+
 def main():
     ap = argparse.ArgumentParser(prog="rkcdp-seed")
     ap.add_argument("--root", "--journal", dest="root")
@@ -308,7 +319,10 @@ def main():
         blk = next(b for b in (mon("query-block") or []) if (b.get("inserted") or {}).get("node-name") == source_node(mon, key))
         size = int(blk["inserted"]["image"]["virtual-size"])
         info = {"node": node, "host": host, "vmid": vmid, "vm": vm_summary(vconf, key),
-                "ips": subprocess.run(["hostname", "-I"], capture_output=True, text=True).stdout.split()}
+                "ips": subprocess.run(["hostname", "-I"], capture_output=True, text=True).stdout.split(),
+                # the manager software in this seed: the API compares it with
+                # the running version to tell whether a reseed is needed
+                "version": manager_version()}
         progress("locate", 0, "VM %d on %s, disk %s" % (vmid, host, key), host=host, vmid=vmid, total=size)
         final, t_point = take_seed(nd, mon, lambda s: host_sh(host, s, timeout=600), key, size, info, progress)
         progress("done", 100, "seed taken %s" % time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(t_point)),
