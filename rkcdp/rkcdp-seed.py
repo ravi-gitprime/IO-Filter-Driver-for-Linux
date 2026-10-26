@@ -107,6 +107,18 @@ class VirshMonitor:
         return ret if isinstance(ret, (dict, list)) else {}
 
 
+def qemu_owner(host, vmid):
+    """uid:gid of the VM's own QEMU process on an oVirt host. The seed file is
+    owned by it, so QEMU opens it as its owner: group access (kvm, 36) fails
+    on NFS servers that look groups up themselves (Debian's nfs-kernel-server
+    runs mountd with --manage-gids; the Pi in the lab, 26 Oct 2026)."""
+    out = host_sh(host, "p=$(pgrep -f -- '-uuid %s' | head -1); test -n \"$p\" && ps -o uid=,gid= -p $p; true"
+                  % vmid, timeout=30).split()
+    if len(out) != 2 or not all(x.isdigit() for x in out):
+        raise RuntimeError("cannot find the QEMU process of VM %s on %s" % (vmid, host))
+    return "%s:%s" % (out[0], out[1])
+
+
 def is_ovirt(vmid):
     """A Proxmox VM is a numeric vmid; an oVirt one is its uuid."""
     return isinstance(vmid, str) and bool(re.fullmatch(r"[0-9a-fA-F-]{36}", vmid))
@@ -328,7 +340,7 @@ def take_seed(nd, mon, sh, key, size, info, progress, clock=time.time, sleep=tim
     part = os.path.join(nd, "seed-%d.raw.part" % t)
     final = os.path.join(nd, "seed-%d.raw" % t)
     sh("set -e; rm -f %s; truncate -s %d %s" % (part, size, part)
-       # oVirt's QEMU runs as qemu in group kvm (36); vdsm's own images are 36:36 0660
+       # oVirt: owned by the VM's QEMU process (qemu_owner), 0660
        + ("; chown %s %s; chmod 0660 %s" % (owner, part, part) if owner else ""))
     try:
         progress("copy", 0, "starting QEMU backup", total=size)
@@ -417,7 +429,7 @@ def main():
                 "version": manager_version()}
         progress("locate", 0, "VM %s on %s, disk %s" % (vmid, host, key), host=host, vmid=vmid, total=size)
         final, t_point = take_seed(nd, mon, lambda s: host_sh(host, s, timeout=600), key, size, info, progress,
-                                   owner="36:36" if is_ovirt(vmid) else None)
+                                   owner=qemu_owner(host, vmid) if is_ovirt(vmid) else None)
         progress("done", 100, "seed taken %s" % time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(t_point)),
                  file=os.path.basename(final), seed_time=t_point, host=host, vmid=vmid, total=size)
         return 0

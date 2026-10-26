@@ -2,8 +2,8 @@
 """rkcdp-seed on oVirt / RHV / OLVM: find the VM by its libvirt uuid, read
 the boot disk from the domain XML, send QMP through virsh, and seed a disk
 that QEMU knows by libvirt's names (node libvirt-1-storage, device
-ua-<disk id>) - against a real QEMU. The seed file is 36:36 0660 like
-vdsm's own images."""
+ua-<disk id>) - against a real QEMU. The seed file is owned by the VM's
+QEMU process (uid:gid), 0660."""
 import importlib.util
 import json
 import os
@@ -123,6 +123,14 @@ try:
 except RuntimeError as e:
     ok("nope" in str(e), "QMP error raised")
 ok(isinstance(T.monitor("h", 101), T.HostMonitor), "Proxmox VM -> Proxmox monitor")
+T.host_sh = lambda h, s, timeout=30: (sent.append(s) or "  107   107\n")
+ok(T.qemu_owner("192.168.1.111", UUID) == "107:107" and "-uuid %s" % UUID in sent[-1], "owner = the VM's QEMU uid:gid")
+T.host_sh = lambda h, s, timeout=30: ""
+try:
+    T.qemu_owner("192.168.1.111", UUID)
+    ok(False, "no qemu")
+except RuntimeError as e:
+    ok("QEMU process" in str(e), "no QEMU process -> clear error")
 
 
 print("4. real QEMU with libvirt's node and device names")
@@ -174,10 +182,10 @@ try:
     os.makedirs(nd)
     sh = lambda s: subprocess.run(["bash", "-c", s], check=True, capture_output=True)  # noqa: E731
     final, _t = T.take_seed(nd, mon, sh, DISK, SIZE, {"node": "src32"}, lambda *a, **k: None,
-                            poll=0.05, owner="36:36")
+                            poll=0.05, owner="107:107")
     st = os.stat(final)
     ok(open(final, "rb").read() == open(src, "rb").read(), "seed == disk")
-    ok((st.st_uid, st.st_gid, st.st_mode & 0o777) == (36, 36, 0o660), "seed file 36:36 0660 (vdsm / kvm)")
+    ok((st.st_uid, st.st_gid, st.st_mode & 0o777) == (107, 107, 0o660), "seed file owned by QEMU's uid:gid, 0660")
     ok(not [x for x in os.listdir(nd) if x.endswith(".part")], "no .part left")
 finally:
     q.kill()
