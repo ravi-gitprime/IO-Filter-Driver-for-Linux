@@ -6,8 +6,10 @@ rkcdp-seed - take a point-in-time seed of this manager's disk, copied by its hos
 Runs on the manager itself (pairing stage seed_mgr_<node>, the Manager
 Recovery "New seed" button, or by hand):
 
-  1. find which Proxmox host runs this VM (our SMBIOS uuid, across
-     /opt/kvmdr/hypervisors.json) and its boot disk
+  1. find which host runs this VM (our SMBIOS uuid, across
+     /opt/kvmdr/hypervisors.json) and its boot disk. Proxmox VE: the VM whose
+     smbios1 uuid is ours. oVirt / RHV / OLVM: the libvirt domain whose uuid
+     is ours (oVirt gives a VM's SMBIOS the VM id)
   2. on that host, QEMU's own backup job (blockdev-backup, sync=full) copies
      the disk to <root>/<node>/seed-<t>.raw.part on the storage share. QEMU
      keeps the seed at the instant the job started: a block the VM rewrites
@@ -23,7 +25,7 @@ The seed is crash-consistent (as after a power cut at the job's start):
 ext4 replays its journal, Postgres its WAL. A rebuilt node then rejoins
 the live primary as a standby (kvmdr-db-fence / heal-standby).
 
-  rkcdp-seed [--root DIR] [--host IP --vmid N]   (both auto-detected)
+  rkcdp-seed [--root DIR] [--host IP --vmid N|UUID]   (both auto-detected)
   rkcdp-seed --status                             print seed.json
 """
 import argparse
@@ -32,7 +34,9 @@ import fcntl
 import json
 import os
 import re
+import shlex
 import socket
+import xml.etree.ElementTree as ET
 import subprocess
 import sys
 import time
@@ -83,6 +87,35 @@ class HostMonitor:
         return json.loads(out[-1]) if out else {}
 
 
+class VirshMonitor:
+    """QMP commands to one VM on an oVirt / RHV / OLVM host, through libvirt
+    (virsh qemu-monitor-command): the same commands HostMonitor sends."""
+
+    def __init__(self, host, dom):
+        self.host, self.vmid = host, dom
+
+    def __call__(self, cmd, **args):
+        q = {"execute": cmd}
+        if args:
+            q["arguments"] = args
+        out = host_sh(self.host, "virsh -c qemu:///system qemu-monitor-command %s %s"
+                      % (shlex.quote(self.vmid), shlex.quote(json.dumps(q))), timeout=120)
+        r = json.loads(out.strip() or "{}")
+        if "error" in r:
+            raise RuntimeError("%s: %s" % (cmd, r["error"]))
+        ret = r.get("return")
+        return ret if isinstance(ret, (dict, list)) else {}
+
+
+def is_ovirt(vmid):
+    """A Proxmox VM is a numeric vmid; an oVirt one is its uuid."""
+    return isinstance(vmid, str) and bool(re.fullmatch(r"[0-9a-fA-F-]{36}", vmid))
+
+
+def monitor(host, vmid):
+    return VirshMonitor(host, vmid) if is_ovirt(vmid) else HostMonitor(host, vmid)
+
+
 def my_uuid():
     """This VM's SMBIOS UUID: Proxmox sets it per VM (smbios1: uuid=...), so it
     is unique even when a rebuilt VM reuses the old VM's MAC."""
@@ -99,7 +132,12 @@ def find_vm(hosts, uuid):
     VM 9100 shared tgt11's MAC), so the seed copied the wrong disk."""
     if not re.fullmatch(r"[0-9a-f-]{36}", uuid or ""):
         raise RuntimeError("cannot read a valid /sys/class/dmi/id/product_uuid: %r" % uuid)
-    script = "grep -liE '^smbios1:.*uuid=%s' /etc/pve/qemu-server/*.conf 2>/dev/null; true" % uuid
+    # Proxmox VE: the smbios1 line of the VM's config. oVirt / RHV / OLVM:
+    # the running libvirt domain with our uuid (read-only virsh is enough).
+    script = ("if [ -d /etc/pve ]; then "
+              "grep -liE '^smbios1:.*uuid=%s' /etc/pve/qemu-server/*.conf 2>/dev/null; "
+              "else virsh -r list --uuid 2>/dev/null | grep -qix '%s' && echo OVIRT:%s; fi; true"
+              % (uuid, uuid, uuid))
     found = []
     for h in hosts:
         ip = h.get("ip") or h.get("hostname")
@@ -108,13 +146,18 @@ def find_vm(hosts, uuid):
         r = ssh(ip, script, timeout=30)
         for m in re.finditer(r"/(\d+)\.conf", r.stdout or ""):
             found.append((ip, int(m.group(1))))
+        for m in re.finditer(r"OVIRT:([0-9a-fA-F-]{36})", r.stdout or ""):
+            found.append((ip, m.group(1).lower()))
     if len(found) > 1:
         raise RuntimeError("SMBIOS uuid %s matches more than one VM: %s" % (uuid, found))
     return found[0] if found else (None, None)
 
 
 def vm_config(host, vmid):
-    """qm config as a dict, and the boot disk's key (scsi0/virtio0/sata0/ide0)."""
+    """qm config as a dict, and the boot disk's key (scsi0/virtio0/sata0/ide0).
+    On oVirt: the libvirt domain XML, and the boot disk's alias (ua-<disk id>)."""
+    if is_ovirt(vmid):
+        return vm_config_ovirt(host_sh(host, "virsh -r dumpxml %s" % shlex.quote(vmid), timeout=60), vmid, host)
     out = host_sh(host, "qm config %d" % vmid, timeout=60)
     conf = {}
     for line in out.splitlines():
@@ -132,8 +175,24 @@ def vm_config(host, vmid):
     return conf, key
 
 
+def vm_config_ovirt(xml, vmid="", host=""):
+    """(domain XML root, boot disk alias). The boot disk is the disk with
+    <boot order='1'/>, else the first disk; its alias is what QEMU calls the
+    device (query-block qdev /machine/peripheral/<alias>/...)."""
+    dom = ET.fromstring(xml)
+    disks = [d for d in dom.findall("./devices/disk") if d.get("device") == "disk"]
+    boot = next((d for d in disks if d.find("boot") is not None and d.find("boot").get("order") == "1"), None)
+    d = boot if boot is not None else (disks[0] if disks else None)
+    al = d.find("alias") if d is not None else None
+    if al is None or not al.get("name"):
+        raise RuntimeError("cannot find the boot disk of VM %s on %s" % (vmid, host))
+    return dom, al.get("name")
+
+
 def vm_summary(conf, key):
     """What rkcdp-rebuild needs to recreate the VM."""
+    if isinstance(conf, ET.Element):
+        return vm_summary_ovirt(conf, key)
     mac, bridge = None, None
     m = re.search(r"=([0-9A-Fa-f:]{17})", conf.get("net0", ""))
     if m:
@@ -148,6 +207,33 @@ def vm_summary(conf, key):
             "macs": {"net0": mac} if mac else {}, "bridge": bridge,
             "firmware": "efi" if conf.get("bios") == "ovmf" else "bios",
             "scsihw": conf.get("scsihw"), "machine": conf.get("machine"), "name": conf.get("name")}
+
+
+def vm_summary_ovirt(dom, key):
+    """vm_summary from an oVirt VM's libvirt domain XML."""
+    unit = {"KiB": 1 << 10, "MiB": 1 << 20, "GiB": 1 << 30, "b": 1, "bytes": 1}
+    m = dom.find("memory")
+    mem = int(int(m.text) * unit.get(m.get("unit", "KiB"), 1 << 10) / (1 << 20)) if m is not None and m.text else 2048
+    v = dom.find("vcpu")
+    # oVirt sets the running count in current= and the hotplug maximum as text
+    cur = (v.get("current") or v.text or "").strip() if v is not None else ""
+    cpus = int(cur) if cur.isdigit() else 1
+    nic = dom.find("./devices/interface")
+    mac = nic.find("mac").get("address").lower() if nic is not None and nic.find("mac") is not None else None
+    src = nic.find("source") if nic is not None else None
+    bridge = (src.get("bridge") or src.get("network")) if src is not None else None
+    disk = next(d for d in dom.findall("./devices/disk") if (d.find("alias") is not None and d.find("alias").get("name") == key))
+    ds = disk.find("source")
+    os_ = dom.find("os")
+    loader = os_.find("loader") if os_ is not None else None
+    efi = os_ is not None and (os_.get("firmware") == "efi" or (loader is not None and "OVMF" in (loader.text or "")))
+    typ = os_.find("type") if os_ is not None else None
+    return {"platform": "ovirt", "vm_id": (dom.findtext("uuid") or "").strip().lower(),
+            "disk_key": key, "volume": (ds.get("file") or ds.get("dev")) if ds is not None else None,
+            "mem_mb": mem, "cpus": cpus, "macs": {"net0": mac} if mac else {}, "bridge": bridge,
+            "firmware": "efi" if efi else "bios", "scsihw": None,
+            "machine": typ.get("machine") if typ is not None else None,
+            "name": (dom.findtext("name") or "").strip() or None}
 
 
 def source_node(mon, key):
@@ -232,7 +318,7 @@ def run_backup(mon, src, part, size, progress, poll=2.0, clock=time.time, sleep=
     return t0
 
 
-def take_seed(nd, mon, sh, key, size, info, progress, clock=time.time, sleep=time.sleep, poll=2.0):
+def take_seed(nd, mon, sh, key, size, info, progress, clock=time.time, sleep=time.sleep, poll=2.0, owner=None):
     """One seed into node dir nd. `sh` runs a shell script where the disk is
     (the host): it creates, syncs and renames the file, so the .raw only ever
     appears complete. Returns the final .raw path."""
@@ -241,7 +327,9 @@ def take_seed(nd, mon, sh, key, size, info, progress, clock=time.time, sleep=tim
         t += 1
     part = os.path.join(nd, "seed-%d.raw.part" % t)
     final = os.path.join(nd, "seed-%d.raw" % t)
-    sh("set -e; rm -f %s; truncate -s %d %s" % (part, size, part))
+    sh("set -e; rm -f %s; truncate -s %d %s" % (part, size, part)
+       # oVirt's QEMU runs as qemu in group kvm (36); vdsm's own images are 36:36 0660
+       + ("; chown %s %s; chmod 0660 %s" % (owner, part, part) if owner else ""))
     try:
         progress("copy", 0, "starting QEMU backup", total=size)
         t_point = run_backup(mon, source_node(mon, key), part, size, progress, poll=poll, clock=clock, sleep=sleep)
@@ -273,7 +361,7 @@ def main():
     ap = argparse.ArgumentParser(prog="rkcdp-seed")
     ap.add_argument("--root", "--journal", dest="root")
     ap.add_argument("--host")
-    ap.add_argument("--vmid", type=int)
+    ap.add_argument("--vmid")
     ap.add_argument("--status", action="store_true")
     a = ap.parse_args()
 
@@ -307,6 +395,10 @@ def main():
     try:
         progress("locate", None, "finding this VM on its host")
         host, vmid = a.host, a.vmid
+        if vmid and vmid.isdigit():
+            vmid = int(vmid)
+        elif vmid:
+            vmid = vmid.lower()
         if not (host and vmid):
             hosts = [{"ip": a.host}] if a.host else (S.load_json(HOSTS_FILE, []) or [])
             host, vmid = find_vm(hosts, my_uuid())
@@ -315,7 +407,7 @@ def main():
         vconf, key = vm_config(host, vmid)
         if "ok" not in host_sh(host, "test -d %s && echo ok || true" % root):
             raise RuntimeError("host %s cannot see %s (replication share not mounted there)" % (host, root))
-        mon = HostMonitor(host, vmid)
+        mon = monitor(host, vmid)
         blk = next(b for b in (mon("query-block") or []) if (b.get("inserted") or {}).get("node-name") == source_node(mon, key))
         size = int(blk["inserted"]["image"]["virtual-size"])
         info = {"node": node, "host": host, "vmid": vmid, "vm": vm_summary(vconf, key),
@@ -323,8 +415,9 @@ def main():
                 # the manager software in this seed: the API compares it with
                 # the running version to tell whether a reseed is needed
                 "version": manager_version()}
-        progress("locate", 0, "VM %d on %s, disk %s" % (vmid, host, key), host=host, vmid=vmid, total=size)
-        final, t_point = take_seed(nd, mon, lambda s: host_sh(host, s, timeout=600), key, size, info, progress)
+        progress("locate", 0, "VM %s on %s, disk %s" % (vmid, host, key), host=host, vmid=vmid, total=size)
+        final, t_point = take_seed(nd, mon, lambda s: host_sh(host, s, timeout=600), key, size, info, progress,
+                                   owner="36:36" if is_ovirt(vmid) else None)
         progress("done", 100, "seed taken %s" % time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(t_point)),
                  file=os.path.basename(final), seed_time=t_point, host=host, vmid=vmid, total=size)
         return 0
