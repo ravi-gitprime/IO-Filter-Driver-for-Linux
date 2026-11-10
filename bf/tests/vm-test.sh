@@ -26,7 +26,7 @@ NODE=$(python3 $R/bf/kbfctl.py attach /dev/tvg/ct $RING) || exit 1
 echo "node $NODE"
 dmsetup table tvg-ct
 python3 $R/bf/tests/reader.py /home/claude/agent $NODE /dev/tvg/ct $T/delta/1 & RD=$!
-sleep 1
+while [ ! -e $T/delta/1.ready ]; do sleep 0.5; done
 
 step base copy after attach
 dd if=/dev/tvg/ct of=$T/base.raw bs=4M status=none conv=sparse

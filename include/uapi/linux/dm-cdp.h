@@ -53,6 +53,9 @@ struct dm_cdp_rec {
 /* status flags */
 #define DM_CDP_S_OVERFLOWED	(1u << 0)	/* overflow since last clear */
 #define DM_CDP_S_DEAD		(1u << 1)	/* target removed, drain and close */
+#define DM_CDP_S_RESYNC		(1u << 2)	/* changes may be untracked (bitmap could
+						 * not grow with the device): the consumer
+						 * must checksum-compare the whole device */
 
 struct dm_cdp_status {
 	__u32 abi_version;

@@ -118,10 +118,12 @@ struct kbf_dev {
 	bool gap_pending;
 	bool overflowed;
 
-	/* dirty bitmap */
+	/* dirty bitmap; grows with the device (lvextend while attached) */
+	rwlock_t bm_lock;		/* read: mark / copy; write: grow */
 	unsigned long *bitmap;
 	u64 nbits;
 	unsigned int chunk_sectors;
+	bool resync;			/* growth failed: full compare needed */
 
 	/* wrapped bios still in flight */
 	atomic_t inflight;
@@ -158,10 +160,48 @@ static void kbf_mark(struct kbf_dev *d, sector_t sector, unsigned int bytes)
 		return;
 	first = sector / d->chunk_sectors;
 	last = (sector + ((bytes + 511) >> 9) - 1) / d->chunk_sectors;
-	if (last >= d->nbits)
+	read_lock(&d->bm_lock);
+	if (last >= d->nbits) {
+		/* only if growing failed: say so rather than lose it */
+		WRITE_ONCE(d->resync, true);
 		last = d->nbits - 1;
-	for (b = first; b <= last; b++)
+	}
+	for (b = first; b <= last && b < d->nbits; b++)
 		set_bit(b, d->bitmap);
+	read_unlock(&d->bm_lock);
+}
+
+/*
+ * The device grew (lvextend, pct resize) while attached. Grow the bitmap
+ * so writes past the old end are still covered if the ring overflows.
+ * Called from the submit path, which may sleep; GFP_NOIO avoids recursing
+ * into this device. If the allocation fails, flag RESYNC.
+ */
+static void kbf_grow(struct kbf_dev *d, sector_t sectors)
+{
+	u64 nbits = DIV_ROUND_UP((u64)sectors, d->chunk_sectors);
+	unsigned long *nb, *old = NULL;
+
+	nb = bitmap_zalloc(nbits, GFP_NOIO | __GFP_NOWARN);
+	if (!nb) {
+		WRITE_ONCE(d->resync, true);
+		return;
+	}
+	write_lock(&d->bm_lock);
+	if (nbits > d->nbits) {
+		bitmap_copy(nb, d->bitmap, d->nbits);
+		old = d->bitmap;
+		d->bitmap = nb;
+		d->nbits = nbits;
+		WRITE_ONCE(d->nr_sectors, sectors);
+		nb = NULL;
+	}
+	write_unlock(&d->bm_lock);
+	bitmap_free(old);
+	bitmap_free(nb);
+	if (old)
+		pr_info("kvmdr-bf%d: device grew to %llu sectors, bitmap %llu bits\n",
+			d->minor, (unsigned long long)sectors, nbits);
 }
 
 static inline struct dm_cdp_rec *kbf_rec_at(struct kbf_dev *d, u64 off)
@@ -371,8 +411,13 @@ static void kbf_submit_bio(struct bio *bio)
 		 * logged in full the first time, so pass it straight on.
 		 */
 		if (bio->bi_end_io != kbf_end_io &&
-		    (op_is_write(bio_op(bio)) || bio_op(bio) == REQ_OP_FLUSH))
+		    (op_is_write(bio_op(bio)) || bio_op(bio) == REQ_OP_FLUSH)) {
+			sector_t cap = bdev_nr_sectors(bio->bi_bdev);
+
+			if (unlikely(cap > READ_ONCE(d->nr_sectors)))
+				kbf_grow(d, cap);
 			kbf_log(d, bio);
+		}
 	} else if (d) {
 		orig = d->orig_submit;
 	}
@@ -501,12 +546,14 @@ static long kbf_ioctl_status(struct kbf_dev *d, void __user *arg)
 
 	memset(&s, 0, sizeof(s));
 	s.abi_version = DM_CDP_ABI_VERSION;
-	s.dev_sectors = d->nr_sectors;
 	s.chunk_sectors = d->chunk_sectors;
 	s.minor = d->minor;
+	read_lock(&d->bm_lock);
+	s.dev_sectors = d->nr_sectors;
 	s.bitmap_bits = d->nbits;
 	s.bitmap_bytes = kbf_bitmap_bytes(d);
 	s.bitmap_set = bitmap_weight(d->bitmap, d->nbits);
+	read_unlock(&d->bm_lock);
 	s.ring_size = d->ring_size;
 
 	spin_lock(&d->lock);
@@ -520,6 +567,8 @@ static long kbf_ioctl_status(struct kbf_dev *d, void __user *arg)
 	spin_unlock(&d->lock);
 	if (READ_ONCE(d->dead))
 		s.flags |= DM_CDP_S_DEAD;
+	if (READ_ONCE(d->resync))
+		s.flags |= DM_CDP_S_RESYNC;
 
 	return copy_to_user(arg, &s, sizeof(s)) ? -EFAULT : 0;
 }
@@ -528,26 +577,41 @@ static long kbf_ioctl_bitmap(struct kbf_dev *d, void __user *arg)
 {
 	struct dm_cdp_bitmap req;
 	unsigned long *tmp;
-	u64 bytes = kbf_bitmap_bytes(d);
-	unsigned long nlongs = BITS_TO_LONGS(d->nbits), i;
+	u64 bytes;
+	unsigned long nlongs, i;
 	long ret = 0;
 
 	if (copy_from_user(&req, arg, sizeof(req)))
 		return -EFAULT;
-	if (req.len < bytes)
-		return -ENOSPC;
-	tmp = vmalloc(bytes);
-	if (!tmp)
-		return -ENOMEM;
+	for (;;) {
+		u64 want = kbf_bitmap_bytes(d);	/* unlocked peek, rechecked below */
+
+		if (req.len < want)
+			return -ENOSPC;		/* caller re-reads status and retries */
+		tmp = vmalloc(want);
+		if (!tmp)
+			return -ENOMEM;
+		read_lock(&d->bm_lock);
+		bytes = kbf_bitmap_bytes(d);
+		nlongs = BITS_TO_LONGS(d->nbits);
+		if (bytes <= want)
+			break;
+		/* the device grew between peek and lock */
+		read_unlock(&d->bm_lock);
+		vfree(tmp);
+	}
 	if (req.flags & DM_CDP_BM_CLEAR) {
 		for (i = 0; i < nlongs; i++)
 			tmp[i] = xchg(&d->bitmap[i], 0UL);
-		spin_lock(&d->lock);
-		d->overflowed = false;
-		spin_unlock(&d->lock);
 	} else {
 		for (i = 0; i < nlongs; i++)
 			tmp[i] = READ_ONCE(d->bitmap[i]);
+	}
+	read_unlock(&d->bm_lock);
+	if (req.flags & DM_CDP_BM_CLEAR) {
+		spin_lock(&d->lock);
+		d->overflowed = false;
+		spin_unlock(&d->lock);
 	}
 	if (copy_to_user(u64_to_user_ptr(req.buf), tmp, bytes))
 		ret = -EFAULT;
@@ -566,7 +630,9 @@ static long kbf_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
 	case DM_CDP_IOC_BITMAP:
 		return kbf_ioctl_bitmap(d, uarg);
 	case DM_CDP_IOC_BITMAP_CLEAR:
+		write_lock(&d->bm_lock);
 		bitmap_zero(d->bitmap, d->nbits);
+		write_unlock(&d->bm_lock);
 		spin_lock(&d->lock);
 		d->overflowed = false;
 		spin_unlock(&d->lock);
@@ -661,6 +727,7 @@ static int kbf_attach(struct kvmdr_bf_attach *a)
 	if (!d)
 		return -ENOMEM;
 	spin_lock_init(&d->lock);
+	rwlock_init(&d->bm_lock);
 	mutex_init(&d->read_lock);
 	init_waitqueue_head(&d->wq);
 	init_waitqueue_head(&d->inflight_wq);

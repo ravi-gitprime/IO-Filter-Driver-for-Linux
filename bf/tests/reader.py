@@ -11,6 +11,7 @@ fd = os.open(node, os.O_RDONLY | os.O_NONBLOCK)
 c = L.Coalescer(1 << 34)
 tail = b""
 gaps = 0
+open(delta.rstrip("/") + ".ready", "w").close()     # handler is installed
 while True:
     select.select([fd], [], [], 0.2)
     while True:
@@ -26,7 +27,7 @@ while True:
             c.add_reread(L.cdp_read_bitmap(fd, clear=True))
     if stop:
         break
-st = L.cdp_status(fd)
+st = L.sync_overflow(c, fd)
 c.feed_buffer(L.pack_rec(L.REC_FLUSH, 0, (c.last_seq or 0) + 1, 0, 0))
 cut = c.cut()
 reread = L.read_ranges(dev, cut["reread"]) if cut else []
