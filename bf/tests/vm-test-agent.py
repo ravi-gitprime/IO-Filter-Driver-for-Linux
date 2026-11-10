@@ -18,7 +18,7 @@ import time
 
 os.environ["KVMDR_LXC"] = "1"
 os.environ["KVMDR_LXC_RING_MB"] = "4"
-AGENT = "/home/claude/agent"
+AGENT = os.environ.get("AGENT_DIR", "/home/claude/agent")
 REPO = "/home/claude/io-filter-driver-for-linux"
 T = "/tmp/kbfa"
 sys.path.insert(0, AGENT)
@@ -88,7 +88,7 @@ pair = {
     "primary_nbd_socket": None, "primary_nbd_export_id": None,
     "secondary_disk_path": DR, "secondary_nbd_socket": None,
     "interval_seconds": 2, "delta_dir": f"{T}/repo/cg/ctpair/ctsrc/deltas",
-    "direction": "forward", "object_type": "ct",
+    "direction": "forward", "object_type": "ct", "ct_ring_mb": 4,
     "primary_disks": [{"target_dev": "rootfs", "path": SRC, "size_bytes": size,
                        "included": True, "is_os": True}],
     "secondary_disks": [{"target_dev": "rootfs", "path": DR, "size_bytes": size}],
@@ -168,9 +168,47 @@ st = L.cdp_status(os.open(node, os.O_RDONLY))
 print(f"kernel: overflows={st['overflows']} records={st['records']}")
 nd = len([d for d in os.listdir(pair["delta_dir"])])
 print(f"deltas written: {nd}")
+# ── status published for the UI (buffer use, filter state, catch-ups) ────
+pub = [u['ct_status'].adapted if hasattr(u['ct_status'], 'adapted') else u['ct_status']
+       for u in updates if 'ct_status' in u]
+last = pub[-1] if pub else {}
+v0 = (last.get('volumes') or [{}])[0]
+# ring_mb is the pair setting clamped to the 16 MB floor; the filter itself was
+# attached with 4 MB here to force overflows. Every cycle in this run is a
+# catch-up (overflow), so there is no consistent point: last_cycle_at only.
+st_ok = (bool(pub) and last.get('ring_mb') == 16 and v0.get('attached') and v0.get('ring_size') == 4 << 20
+         and last.get('rereads', 0) >= 1 and last.get('last_cycle_at'))
+print(f"ct_status: {len(pub)} update(s), ring_mb={last.get('ring_mb')}, "
+      f"ring_size={v0.get('ring_size')}, rereads={last.get('rereads')}, "
+      f"last_cycle_at={'set' if last.get('last_cycle_at') else 'missing'}")
+
+# ── reconcile: a live pair keeps its filter, no pair → detached ───────────
+class _Cur:
+    def __init__(self, rows): self.rows = rows
+    def __enter__(self): return self
+    def __exit__(self, *a): pass
+    def execute(self, *a): pass
+    def fetchall(self): return self.rows
+class _Conn:
+    def __init__(self, rows): self.rows = rows
+    def cursor(self): return _Cur(self.rows)
+    def close(self): pass
+log_r = logging.getLogger("reconcile")
+A.get_db = lambda gcfg: _Conn([{'pair_name': 'ctpair', 'primary_disks': pair['primary_disks']}])
+kept = asyncio.run(A._ct_reconcile_once(None, log_r)) == [] and L.kbf_find(SRC) == node
+A.get_db = lambda gcfg: _Conn([])
+gone = asyncio.run(A._ct_reconcile_once(None, log_r)) == [node] and L.kbf_find(SRC) is None
+def _boom(gcfg): raise RuntimeError("db down")
+A.get_db = _boom
+safe = asyncio.run(A._ct_reconcile_once(None, log_r)) == []
+print(f"reconcile: live pair kept={kept}, no pair detached={gone}, db error detaches nothing={safe}")
+
+ok_all = bad == 0 and ssz == dsz and st_ok and kept and gone and safe
 print("AGENT COMPARE", "PASS" if bad == 0 and ssz == dsz else f"FAIL ({bad} MiB differ)")
+print("AGENT CT ALL", "PASS" if ok_all else "FAIL")
 sh("fsfreeze -u /mnt/a", check=False)
-L.kbf_detach(node)
+if L.kbf_find(SRC):
+    L.kbf_detach(node)
 sh("umount /mnt/a", check=False)
 sh("rmmod kvmdr-bf", check=False)
 sh(f"kill $(cat {T}/sshd.pid)", check=False)
