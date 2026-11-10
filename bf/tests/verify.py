@@ -9,9 +9,9 @@ fd = os.open(dev, os.O_RDONLY); n = os.lseek(fd, 0, 2); os.close(fd)
 with open(base, "r+b") as f:
     f.truncate(n)
 bad, off = 0, 0
-with open(base, "rb") as a, open(dev, "rb") as b:
+with open(base, "rb") as a, L.DirectReader(dev) as b:      # never trust the device cache
     while off < n:
-        x, y = a.read(1 << 20), b.read(1 << 20)
+        x, y = a.read(1 << 20), b.pread(1 << 20, off)
         if x != y:
             bad += 1
             if bad < 5:
