@@ -1,0 +1,178 @@
+#!/usr/bin/env python3
+"""Agent integration test for containers, inside a throwaway VM.
+
+Runs the REAL agent ct_cdp_loop and the REAL apply_blocks_multi (local
+qemu-nbd/qemu-io branch) against a mounted ext4 on an LVM-thin LV, with a
+4 MiB ring so overflows force streamed re-reads, plus an online lvextend.
+Only the database calls and ssh-to-self are stubbed. At the end the source
+is frozen, the loop catches up, and source and DR LV must be byte-identical.
+"""
+import asyncio
+import importlib.util
+import logging
+import os
+import subprocess
+import sys
+import threading
+import time
+
+os.environ["KVMDR_LXC"] = "1"
+os.environ["KVMDR_LXC_RING_MB"] = "4"
+AGENT = "/home/claude/agent"
+REPO = "/home/claude/io-filter-driver-for-linux"
+T = "/tmp/kbfa"
+sys.path.insert(0, AGENT)
+
+
+def sh(cmd, check=True):
+    r = subprocess.run(cmd, shell=True, capture_output=True, text=True)
+    if check and r.returncode:
+        raise SystemExit(f"FAILED: {cmd}\n{r.stdout}{r.stderr}")
+    return r.stdout.strip()
+
+
+sh(f"rm -rf {T}; mkdir -p {T}")
+sh("modprobe dm-thin-pool")
+sh(f"truncate -s 700M {T}/pv.img")
+loop = sh(f"losetup -f --show {T}/pv.img")
+sh(f"pvcreate -q {loop} && vgcreate -q avg {loop}")
+sh("lvcreate -q -L 600M -T avg/pool")
+sh("lvcreate -q -V 128M -T avg/pool -n src && lvcreate -q -V 128M -T avg/pool -n dr")
+sh("mkfs.ext4 -q /dev/avg/src && mkdir -p /mnt/a && mount /dev/avg/src /mnt/a")
+sh("dd if=/dev/urandom of=/mnt/a/before bs=1M count=10 conv=fsync status=none")
+sh(f"insmod {REPO}/bf/kvmdr-bf.ko")
+
+# ── sshd on 127.0.0.2: the DR "host", so apply takes the production
+#    remote batch path (ssh + tar + qemu-nbd + qemu-io), not the local one ──
+DRHOST = "127.0.0.2"
+sh("mkdir -p /run/sshd /root/.ssh && chmod 700 /root/.ssh")
+sh(f"ssh-keygen -q -t ed25519 -N '' -f {T}/hostkey")
+sh(f"ssh-keygen -q -t ed25519 -N '' -f {T}/clientkey")
+sh(f"cp {T}/clientkey.pub {T}/authorized_keys")
+open(f"{T}/sshd_config", "w").write(
+    f"ListenAddress {DRHOST}\nHostKey {T}/hostkey\nPermitRootLogin yes\n"
+    f"AuthorizedKeysFile {T}/authorized_keys\nStrictModes no\nUsePAM yes\n"
+    f"PidFile {T}/sshd.pid\nPasswordAuthentication no\n"
+    f"Subsystem sftp /usr/lib/openssh/sftp-server\n")
+sh(f"/usr/sbin/sshd -f {T}/sshd_config")
+with open("/root/.ssh/config", "a") as f:
+    f.write(f"\n# kvmdr-vm-test\nHost {DRHOST}\n  IdentityFile {T}/clientkey\n"
+            f"  UserKnownHostsFile /dev/null\n")
+print("sshd", sh(f"ssh -o StrictHostKeyChecking=no -o BatchMode=yes root@{DRHOST} echo DR_OK"))
+
+logging.basicConfig(level=logging.INFO, format="%(name)s %(levelname)s %(message)s")
+spec = importlib.util.spec_from_file_location("agent", f"{AGENT}/cbt-agent-2.0-4.py")
+A = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(A)
+import lxc_cdp as L   # noqa: E402
+
+SRC, DR = "/dev/avg/src", "/dev/avg/dr"
+
+# ── "initial sync": attach first, copy, put the copy on the DR LV ─────────
+node = L.kbf_attach(SRC, 4)
+print("attached", node)
+size = L.DirectReader(SRC).size
+ch = 4 << 20
+open(f"{T}/base.raw", "wb").truncate(size)
+A._ct_copy_batch(SRC, f"{T}/base.raw", [(i, i * ch, min(ch, size - i * ch))
+                                       for i in range((size + ch - 1) // ch)])
+sh(f"dd if={T}/base.raw of={DR} bs=4M oflag=direct status=none")
+print("base copied")
+
+state = {"state": "replicating"}
+pair = {
+    "pair_name": "ctpair", "primary_vm": "ctsrc", "cg_name": "cg",
+    "primary_host": "localhost", "primary_ssh_user": "root",
+    "secondary_host": DRHOST, "secondary_ssh_user": "root",
+    "primary_disk_path": SRC, "primary_disk_node": None, "primary_bitmap": None,
+    "primary_nbd_socket": None, "primary_nbd_export_id": None,
+    "secondary_disk_path": DR, "secondary_nbd_socket": None,
+    "interval_seconds": 2, "delta_dir": f"{T}/repo/cg/ctpair/ctsrc/deltas",
+    "direction": "forward", "object_type": "ct",
+    "primary_disks": [{"target_dev": "rootfs", "path": SRC, "size_bytes": size,
+                       "included": True, "is_os": True}],
+    "secondary_disks": [{"target_dev": "rootfs", "path": DR, "size_bytes": size}],
+}
+updates = []
+A.db_get_pair = lambda gcfg, name: dict(pair, **state)
+A.db_update_pair = lambda gcfg, name, **kw: updates.append(kw)
+A.create_alert = lambda *a, **k: None
+# The test VM is not a PVE host, so hv_autodetect would say oVirt and the DR
+# side would serve the raw LV as qcow2. Container pairs only exist on PVE.
+A.hv_autodetect = lambda *a, **k: 'pve'
+
+
+# Record every cut: an empty cut (None) taken after the freeze means every
+# write before the freeze was already cut and applied (cycles are sequential).
+cuts = []
+_orig_cut = L.Coalescer.cut
+
+
+def _cut(self, *a, **k):
+    r = _orig_cut(self, *a, **k)
+    cuts.append((time.time(), r is None))
+    return r
+
+
+L.Coalescer.cut = _cut
+
+
+def workload():
+    time.sleep(3)
+    for i in range(4):
+        sh(f"dd if=/dev/urandom of=/mnt/a/f{i} bs=1M count=12 conv=fsync status=none")
+    print("growing source 128M -> 192M")
+    sh("lvextend -q -L 192M avg/src && resize2fs /dev/avg/src >/dev/null 2>&1")
+    sh("dd if=/dev/urandom of=/mnt/a/big bs=1M count=40 conv=fsync status=none")
+    sh("rm -f /mnt/a/before && sync")
+    sh("fsfreeze -f /mnt/a")
+    frozen = time.time()
+    print("source frozen; letting the loop catch up")
+    t_end = frozen + 900
+    while time.time() < t_end and not any(t > frozen + 1 and empty for t, empty in cuts):
+        time.sleep(1)
+    print(f"caught up after {time.time() - frozen:.0f}s" if time.time() < t_end
+          else "TIMEOUT waiting for catch-up")
+    state["state"] = "idle"
+
+
+async def main():
+    th = threading.Thread(target=workload)
+    th.start()
+    await A.ct_cdp_loop(pair, None)
+    th.join()
+
+
+try:
+    asyncio.run(main())
+except Exception:
+    # debug: show what the target was asked to write and qemu-io's own error
+    print(sh("for d in /tmp/kvmdr_batch_*/; do echo == $d; cat $d/mani; ls -l $d; tail -5 $d/out; done", check=False))
+    print(sh("ls -l /tmp/*.sock /run/*.sock 2>/dev/null; cat /tmp/cbt-qemu-nbd.log; ps aux | grep [q]emu-nbd", check=False))
+    print(sh("d=$(ls -d /tmp/kvmdr_batch_*/ | head -1); f=$(head -1 $d/mani | cut -d'|' -f1); "
+             "s=$(ps aux | grep [q]emu-nbd | grep -o 'socket=[^ ]*' | head -1 | cut -d= -f2); "
+             "qemu-io -f raw -c \"write -s $d/$f 0 262144\" \"nbd+unix:///?socket=$s\"", check=False))
+    raise
+
+# ── compare source and DR (both read with O_DIRECT) ───────────────────────
+ssz, dsz = L.DirectReader(SRC).size, L.DirectReader(DR).size
+print(f"sizes: source {ssz >> 20} MiB, DR {dsz >> 20} MiB")
+bad = 0
+with L.DirectReader(SRC) as a, L.DirectReader(DR) as b:
+    off = 0
+    while off < ssz:
+        if a.pread(1 << 20, off) != b.pread(1 << 20, off):
+            bad += 1
+        off += 1 << 20
+st = L.cdp_status(os.open(node, os.O_RDONLY))
+print(f"kernel: overflows={st['overflows']} records={st['records']}")
+nd = len([d for d in os.listdir(pair["delta_dir"])])
+print(f"deltas written: {nd}")
+print("AGENT COMPARE", "PASS" if bad == 0 and ssz == dsz else f"FAIL ({bad} MiB differ)")
+sh("fsfreeze -u /mnt/a", check=False)
+L.kbf_detach(node)
+sh("umount /mnt/a", check=False)
+sh("rmmod kvmdr-bf", check=False)
+sh(f"kill $(cat {T}/sshd.pid)", check=False)
+cfg = open("/root/.ssh/config").read()
+open("/root/.ssh/config", "w").write(cfg.split("\n# kvmdr-vm-test\n")[0])

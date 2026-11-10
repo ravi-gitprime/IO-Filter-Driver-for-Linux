@@ -546,6 +546,9 @@ static long kbf_ioctl_status(struct kbf_dev *d, void __user *arg)
 
 	memset(&s, 0, sizeof(s));
 	s.abi_version = DM_CDP_ABI_VERSION;
+	/* kvmdr-bf: which block device this is (major << 32 | minor), so a
+	 * restarted consumer can find its existing attachment */
+	s.reserved[0] = ((u64)MAJOR(d->devt) << 32) | MINOR(d->devt);
 	s.chunk_sectors = d->chunk_sectors;
 	s.minor = d->minor;
 	read_lock(&d->bm_lock);
