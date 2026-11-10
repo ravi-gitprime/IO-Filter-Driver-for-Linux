@@ -100,6 +100,8 @@ A.create_alert = lambda *a, **k: None
 # The test VM is not a PVE host, so hv_autodetect would say oVirt and the DR
 # side would serve the raw LV as qcow2. Container pairs only exist on PVE.
 A.hv_autodetect = lambda *a, **k: 'pve'
+points = []
+A._ct_point_record = lambda gcfg, pn, did, ts, cons: points.append((did, ts, cons))
 
 
 # Record every cut: an empty cut (None) taken after the freeze means every
@@ -203,7 +205,11 @@ A.get_db = _boom
 safe = asyncio.run(A._ct_reconcile_once(None, log_r)) == []
 print(f"reconcile: live pair kept={kept}, no pair detached={gone}, db error detaches nothing={safe}")
 
-ok_all = bad == 0 and ssz == dsz and st_ok and kept and gone and safe
+lk = A._pair_snap_lock("ctpair")
+pts_ok = len(points) == nd and all(p[0] for p in points) and not lk.locked()
+print(f"recovery points: {len(points)} recorded for {nd} delta(s), "
+      f"consistent={sum(1 for p in points if p[2])}, snap lock free={not lk.locked()}")
+ok_all = bad == 0 and ssz == dsz and st_ok and kept and gone and safe and pts_ok
 print("AGENT COMPARE", "PASS" if bad == 0 and ssz == dsz else f"FAIL ({bad} MiB differ)")
 print("AGENT CT ALL", "PASS" if ok_all else "FAIL")
 sh("fsfreeze -u /mnt/a", check=False)
