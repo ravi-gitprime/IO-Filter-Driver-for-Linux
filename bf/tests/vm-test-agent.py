@@ -123,6 +123,10 @@ def workload():
     time.sleep(3)
     for i in range(4):
         sh(f"dd if=/dev/urandom of=/mnt/a/f{i} bs=1M count=12 conv=fsync status=none")
+        if i == 1:
+            # DR snapshot mid-run, NOT between cycles on purpose: the converge
+            # replay from before it must still land exactly on the last point
+            sh("lvcreate -q -s -kn -n dr_snap_mid avg/dr")
     print("growing source 128M -> 192M")
     sh("lvextend -q -L 192M avg/src && resize2fs /dev/avg/src >/dev/null 2>&1")
     sh("dd if=/dev/urandom of=/mnt/a/big bs=1M count=40 conv=fsync status=none")
@@ -205,11 +209,45 @@ A.get_db = _boom
 safe = asyncio.run(A._ct_reconcile_once(None, log_r)) == []
 print(f"reconcile: live pair kept={kept}, no pair detached={gone}, db error detaches nothing={safe}")
 
+# ── container simulate data path: thin snapshot of the mid-run snapshot,
+#    grown to the DR size (the source grew after it), then every delta
+#    replayed onto it by the real sim_converge_volumes → must equal DR ────
+from datetime import datetime as _dt, timezone as _tz   # noqa: E402
+rows = [{'delta_id': d, 'created_at': _dt.fromtimestamp(ts, _tz.utc), 'bytes_total': 0}
+        for d, ts, _c in points]
+
+
+class _DCur(_Cur):
+    def execute(self, sql, params=()):
+        lo, hi = (_dt.fromisoformat(params[1]), _dt.fromisoformat(params[2]))
+        self.rows = [r for r in rows if lo < r['created_at'] <= hi]
+
+
+class _DConn(_Conn):
+    def cursor(self): return _DCur([])
+
+
+A.get_db = lambda gcfg: _DConn([])
+sh(f"lvcreate -q -s -kn -n sim1 avg/dr_snap_mid && lvchange -ay avg/sim1 && "
+   f"lvextend -q -L {dsz}b avg/sim1")
+after = (rows[0]['created_at'].replace(year=2000)).isoformat()
+upto = rows[-1]['created_at'].isoformat()
+cv = asyncio.run(A.sim_converge_volumes(pair, None, {'rootfs': '/dev/avg/sim1'}, after, upto, 1))
+sbad = 0
+with L.DirectReader('/dev/avg/sim1') as a, L.DirectReader(DR) as b:
+    off = 0
+    while off < dsz:
+        if a.pread(1 << 20, off) != b.pread(1 << 20, off):
+            sbad += 1
+        off += 1 << 20
+sim_ok = sbad == 0 and cv['applied'] == len(rows) and not cv['skipped']
+print(f"ct simulate converge: applied={cv['applied']} skipped={cv['skipped']}, "
+      f"sim vs DR {'identical' if sbad == 0 else f'{sbad} MiB differ'}")
 lk = A._pair_snap_lock("ctpair")
 pts_ok = len(points) == nd and all(p[0] for p in points) and not lk.locked()
 print(f"recovery points: {len(points)} recorded for {nd} delta(s), "
       f"consistent={sum(1 for p in points if p[2])}, snap lock free={not lk.locked()}")
-ok_all = bad == 0 and ssz == dsz and st_ok and kept and gone and safe and pts_ok
+ok_all = bad == 0 and ssz == dsz and st_ok and kept and gone and safe and pts_ok and sim_ok
 print("AGENT COMPARE", "PASS" if bad == 0 and ssz == dsz else f"FAIL ({bad} MiB differ)")
 print("AGENT CT ALL", "PASS" if ok_all else "FAIL")
 sh("fsfreeze -u /mnt/a", check=False)
