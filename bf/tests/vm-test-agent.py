@@ -247,7 +247,9 @@ lk = A._pair_snap_lock("ctpair")
 pts_ok = len(points) == nd and all(p[0] for p in points) and not lk.locked()
 print(f"recovery points: {len(points)} recorded for {nd} delta(s), "
       f"consistent={sum(1 for p in points if p[2])}, snap lock free={not lk.locked()}")
-ok_all = bad == 0 and ssz == dsz and st_ok and kept and gone and safe and pts_ok and sim_ok
+ack = (last.get('loop_stopped') or {}).get('state') == 'idle'
+print(f"stop acknowledged: {last.get('loop_stopped')}")
+ok_all = bad == 0 and ssz == dsz and st_ok and kept and gone and safe and pts_ok and sim_ok and ack
 print("AGENT COMPARE", "PASS" if bad == 0 and ssz == dsz else f"FAIL ({bad} MiB differ)")
 print("AGENT CT ALL", "PASS" if ok_all else "FAIL")
 sh("fsfreeze -u /mnt/a", check=False)
