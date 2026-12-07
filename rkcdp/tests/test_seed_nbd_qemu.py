@@ -200,6 +200,71 @@ def run(style):
         shutil.rmtree(tmp)
 
 
+def local_mode(style):
+    """3.2-60: the share is on this manager, the host has none: this
+    manager's own qemu-nbd through HostRelay (only the host may connect)."""
+    tmp = tempfile.mkdtemp(dir=os.environ.get("TMPDIR"))
+    T.NBD_PID = os.path.join(tmp, "nbd.pid")
+    T.NBD_PORT, T.FWD_PORT = free_port(), free_port()
+    q, mon, src = Q.vm(tmp, style)
+    try:
+        nd = os.path.join(tmp, "replication", "_kvmdr", "rkcdp", "tgt1")
+        os.makedirs(nd)
+        store = T.Remote(None, run_sh=T.local_sh)
+        # a stranger is refused, the host (127.0.0.1 here) gets through
+        r = T.HostRelay("127.0.0.1", "10.9.9.9").start()
+        c = socket.create_connection(("127.0.0.1", T.FWD_PORT)); c.settimeout(3)
+        assert c.recv(1) == b"", "a connection from another address must be closed"
+        c.close(); r.stop()
+        before = {}
+        orig = T.run_backup
+
+        def wrapped(m, s, part, size, progress, **kw):
+            before["img"] = Q.snapshot_now(mon, src)
+            assert kw.get("nbd") == ("127.0.0.1", T.FWD_PORT)
+            return orig(m, s, part, size, progress, **kw)
+        T.run_backup = wrapped
+        fw = T.HostRelay("127.0.0.1", "127.0.0.1")
+        msgs = []
+        try:
+            final, _ = T.take_seed(nd, mon, lambda s: store.sh(s), "scsi0", 384 << 20, {"node": "tgt1"},
+                                   lambda *a, **k: msgs.append(a[2] if len(a) > 2 else k.get("msg", "")),
+                                   poll=0.05, remote=store, forward=fw)
+        finally:
+            T.run_backup = orig
+        assert open(final, "rb").read() == before["img"], "local NBD seed is not the disk at the job's start"
+        assert not nbd_running() and fw.srv is None
+        assert any("through this manager" in (m or "") for m in msgs), msgs
+        print("ok %-8s local NBD (share here, host without it): seed == disk; strangers refused" % style)
+    finally:
+        try:
+            mon("quit")
+        except Exception:
+            pass
+        q.wait()
+        subprocess.run(["bash", "-c", "kill $(cat %s) 2>/dev/null" % T.NBD_PID])
+        shutil.rmtree(tmp)
+
+
+def where():
+    """3.2-60: the share is here when its path is on a mount other than /;
+    the other manager comes from kvmdr.conf, not the receiver's state."""
+    fm = lambda out: (lambda c: subprocess.CompletedProcess(c, 0, out, ""))  # noqa: E731
+    assert T.share_here("/replication/_kvmdr/rkcdp", run=fm("/replication\n")) is True
+    assert T.share_here("/replication/_kvmdr/rkcdp", run=fm("/\n")) is False
+    tmp = tempfile.mkdtemp()
+    conf = os.path.join(tmp, "kvmdr.conf")
+    open(conf, "w").write("[database]\nhost_primary = sourcega32\nhost_failover = targetga32\n")
+    assert T.other_manager(conf, os.path.join(tmp, "none"), mine={"sourcega32", "192.168.1.217"}) == "targetga32"
+    assert T.other_manager(conf, os.path.join(tmp, "none"), mine={"targetga32"}) == "sourcega32"
+    open(conf, "w").write("[database]\nhost_primary =\nhost_failover =\n")
+    st = os.path.join(tmp, "s.json")
+    S.write_json(st, {"offsite": True, "peer": "10.0.0.2"})
+    assert T.other_manager(conf, st, mine=set()) == "10.0.0.2"
+    shutil.rmtree(tmp)
+    print("ok where: share here by mount, other manager from kvmdr.conf (state as fallback)")
+
+
 def offsite():
     tmp = tempfile.mkdtemp()
     p = os.path.join(tmp, "s.json")
@@ -214,5 +279,7 @@ def offsite():
 
 if __name__ == "__main__":
     offsite()
+    where()
     for style in ("drive", "blockdev"):
         run(style)
+        local_mode(style)

@@ -33,6 +33,12 @@ an NBD export of the .part that the other manager serves (qemu-nbd on its
 meta and the rename happen on the other manager over ssh (itself through
 8445). One port between the sites, no shared storage.
 
+The manager decides where the share is itself (3.2-60): mounted here, or at
+the other manager named in kvmdr.conf. A host that cannot see the share (a
+new install: hosts get their agent only after pairing) seeds through NBD
+too: from this manager's own qemu-nbd when the share is here (HostRelay,
+this host only, no 8445), through 8445 when it is at the other manager.
+
   rkcdp-seed [--root DIR] [--host IP --vmid N|UUID]   (both auto-detected)
   rkcdp-seed --status                             print seed.json
 """
@@ -47,6 +53,7 @@ import socket
 import xml.etree.ElementTree as ET
 import subprocess
 import sys
+import threading
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -60,6 +67,7 @@ TARGET = "rkcdp-seed-target"
 SSH = ["ssh", "-o", "StrictHostKeyChecking=no", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8"]
 # 3.2-58: the TLS only site
 SHARE_STATE = os.environ.get("KVMDR_SHARE_STATE", "/var/lib/kvmdr/share-access.json")
+KVMDR_CONF = os.environ.get("KVMDR_CONF", "/opt/kvmdr/kvmdr.conf")
 RECEIVER = os.environ.get("KVMDR_RECEIVER", "/opt/kvmdr/kvmdr-receiver")
 NBD_PORT = 10810            # qemu-nbd on the other manager, 127.0.0.1 only (kvmdr-receiver SEED_NBD_PORT)
 FWD_PORT = 10811            # this manager, for its own host: into 8445
@@ -86,10 +94,126 @@ def host_sh(host, script, timeout=120):
 
 
 def offsite_peer(path=None):
-    """The other manager when this one is at the TLS only site (the share is
-    there, not here), from the state kvmdr-receiver writes each minute."""
+    """The other manager from the state kvmdr-receiver writes each minute
+    (a fallback for other_manager)."""
     st = S.load_json(path or SHARE_STATE, {}) or {}
     return st.get("peer") if st.get("offsite") is True and st.get("peer") else None
+
+
+def share_here(root, run=None):
+    """3.2-60: the share is mounted on this manager: the filesystem holding
+    root (or its nearest existing parent) is not the root disk. Decided here,
+    not from the receiver's state file, which pairing can outrun (7 Dec 2026:
+    sourcega32 took its share to be local and wrote seed.json to its own
+    disk)."""
+    run = run or (lambda c: subprocess.run(c, capture_output=True, text=True, timeout=10))
+    p = os.path.abspath(root)
+    while p != "/" and not os.path.exists(p):
+        p = os.path.dirname(p)
+    r = run(["findmnt", "-n", "-o", "TARGET", "--target", p])
+    return (r.stdout or "").strip() not in ("", "/")
+
+
+def my_addresses():
+    names = {socket.gethostname()}
+    try:
+        out = subprocess.run(["ip", "-4", "-o", "addr"], capture_output=True, text=True, timeout=5).stdout
+        for ln in out.splitlines():
+            f = ln.split()
+            if "inet" in f:
+                names.add(f[f.index("inet") + 1].split("/")[0])
+    except Exception:
+        pass
+    return names
+
+
+def other_manager(conf_path=None, state_path=None, mine=None):
+    """The other manager of the pair: kvmdr.conf [database] host_primary /
+    host_failover (pairing writes both before the seeds), else the
+    receiver's state."""
+    import configparser
+    mine = mine if mine is not None else my_addresses()
+    c = configparser.ConfigParser()
+    try:
+        c.read(conf_path or KVMDR_CONF)
+        for k in ("host_primary", "host_failover"):
+            v = (c.get("database", k, fallback="") or "").strip()
+            if v and v not in mine:
+                return v
+    except Exception:
+        pass
+    return offsite_peer(state_path)
+
+
+class HostRelay:
+    """3.2-60: the share is on this manager but the host cannot see it.
+    bind_ip:FWD_PORT here, for this host only, into this manager's own
+    qemu-nbd on 127.0.0.1:NBD_PORT (no 8445: both are on this site)."""
+
+    def __init__(self, bind_ip, host_ip):
+        self.bind_ip, self.host_ip, self.srv = bind_ip, host_ip, None
+
+    def start(self):
+        srv = socket.socket()
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind((self.bind_ip, FWD_PORT))
+        srv.listen(4)
+        self.srv = srv
+        threading.Thread(target=self._accept, daemon=True).start()
+        return self
+
+    def _accept(self):
+        while self.srv:
+            try:
+                c, addr = self.srv.accept()
+            except OSError:
+                return
+            if addr[0] != self.host_ip:
+                log("seed relay: refused %s (only %s)" % (addr[0], self.host_ip))
+                c.close()
+                continue
+            try:
+                u = socket.create_connection(("127.0.0.1", NBD_PORT), timeout=10)
+                u.settimeout(None)
+            except OSError as e:
+                log("seed relay: qemu-nbd not answering: %s" % e)
+                c.close()
+                continue
+            for a, b in ((c, u), (u, c)):
+                threading.Thread(target=self._pipe, args=(a, b), daemon=True).start()
+
+    @staticmethod
+    def _pipe(a, b):
+        try:
+            while True:
+                d = a.recv(1 << 20)
+                if not d:
+                    break
+                b.sendall(d)
+        except OSError:
+            pass
+        finally:
+            for x in (a, b):
+                try:
+                    x.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+
+    def stop(self):
+        srv, self.srv = self.srv, None
+        if srv:
+            try:
+                srv.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            srv.close()
+
+
+def local_sh(script, timeout=120):
+    r = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=timeout)
+    if r.returncode != 0:
+        raise RuntimeError((r.stderr or r.stdout).strip()[-400:])
+    return r.stdout
 
 
 def src_ip_towards(ip):
@@ -102,7 +226,8 @@ def src_ip_towards(ip):
 
 
 class Remote:
-    """Files on the other manager's share, over ssh (TLS only: through 8445)."""
+    """Files on the share where it is: the other manager over ssh (TLS only:
+    through 8445), or (peer None, run_sh local_sh) this manager."""
 
     def __init__(self, peer, run_sh=None):
         self.peer = peer
@@ -452,7 +577,8 @@ def take_seed(nd, mon, sh, key, size, info, progress, clock=time.time, sleep=tim
             remote.nbd_start(part)
             forward.start()
             nbd = (forward.bind_ip, FWD_PORT)
-            progress("copy", 0, "starting QEMU backup through 8445 to %s" % remote.peer, total=size)
+            progress("copy", 0, ("starting QEMU backup through 8445 to %s" % remote.peer) if remote.peer
+                     else "starting QEMU backup through this manager (the host has no share)", total=size)
         try:
             t_point = run_backup(mon, source_node(mon, key), part, size, progress, poll=poll, clock=clock,
                                  sleep=sleep, nbd=nbd)
@@ -499,7 +625,12 @@ def main():
     nd = os.path.join(root, node)
     seed_json = os.path.join(nd, "seed.json")
 
-    peer = offsite_peer()
+    # 3.2-60: where the share is, decided here: this manager, or the other one
+    here = share_here(root)
+    peer = None if here else other_manager()
+    if peer is None and not here:
+        log("no share on this manager and no other manager known (%s)" % KVMDR_CONF)
+        return 1
     remote = Remote(peer) if peer else None
 
     if a.status:
@@ -539,14 +670,17 @@ def main():
         if not host or not vmid:
             raise RuntimeError("could not find a VM with this node's SMBIOS uuid on any host in %s" % HOSTS_FILE)
         vconf, key = vm_config(host, vmid)
-        forward = None
+        forward, nbd_store = None, remote
         if remote:
             # TLS only site: neither this manager nor its host has the share
             if not remote.isdir(root):
                 raise RuntimeError("the other manager %s cannot see %s (its repository is not mounted)" % (peer, root))
             forward = SeedForward(src_ip_towards(host), host)
         elif "ok" not in host_sh(host, "test -d %s && echo ok || true" % root):
-            raise RuntimeError("host %s cannot see %s (replication share not mounted there)" % (host, root))
+            # 3.2-60: the share is here, the host has none (a new install:
+            # hosts get their agent only after pairing): through this manager
+            nbd_store = Remote(None, run_sh=local_sh)
+            forward = HostRelay(src_ip_towards(host), host)
         mon = monitor(host, vmid)
         blk = next(b for b in (mon("query-block") or []) if (b.get("inserted") or {}).get("node-name") == source_node(mon, key))
         size = int(blk["inserted"]["image"]["virtual-size"])
@@ -556,10 +690,10 @@ def main():
                 # the running version to tell whether a reseed is needed
                 "version": manager_version()}
         progress("locate", 0, "VM %s on %s, disk %s" % (vmid, host, key), host=host, vmid=vmid, total=size)
-        sh = (lambda s: remote.sh(s, timeout=600)) if remote else (lambda s: host_sh(host, s, timeout=600))
+        sh = (lambda s: nbd_store.sh(s, timeout=600)) if nbd_store else (lambda s: host_sh(host, s, timeout=600))
         final, t_point = take_seed(nd, mon, sh, key, size, info, progress,
-                                   owner=qemu_owner(host, vmid) if is_ovirt(vmid) and not remote else None,
-                                   remote=remote, forward=forward)
+                                   owner=qemu_owner(host, vmid) if is_ovirt(vmid) and not nbd_store else None,
+                                   remote=nbd_store, forward=forward)
         progress("done", 100, "seed taken %s" % time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(t_point)),
                  file=os.path.basename(final), seed_time=t_point, host=host, vmid=vmid, total=size)
         return 0
