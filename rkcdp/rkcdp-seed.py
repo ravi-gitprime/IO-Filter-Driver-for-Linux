@@ -73,6 +73,12 @@ NBD_PORT = 10810            # qemu-nbd on the other manager, 127.0.0.1 only (kvm
 FWD_PORT = 10811            # this manager, for its own host: into 8445
 NBD_PID = "/run/rkcdp-seed-nbd.pid"
 NBD_EXPORT = "seed"
+# 3.2-62: through NBD the manager writes the seed (qemu-nbd). On 7 Dec 2026
+# targetga32 went to load 17 and its setup page froze: QEMU's backup job ran
+# unthrottled and qemu-nbd (cache=writeback) piled dirty pages on a slow NFS
+# share. The job is capped (rkcdp.conf seed_max_mbps, 0 = no cap) and
+# qemu-nbd writes through, so the manager never holds more than in flight.
+SEED_MAX_MBPS = 100
 
 
 def log(msg):
@@ -249,7 +255,7 @@ class Remote:
         """qemu-nbd serving part on 127.0.0.1:NBD_PORT (an old one stopped first)."""
         self.nbd_stop()
         self.sh("set -e; qemu-nbd --fork --persistent --pid-file=%s -f raw -b 127.0.0.1 -p %d -x %s "
-                "--cache=writeback --discard=unmap --detect-zeroes=unmap %s"
+                "--cache=writethrough --discard=unmap --detect-zeroes=unmap %s"
                 % (NBD_PID, NBD_PORT, NBD_EXPORT, shlex.quote(part)), timeout=60)
 
     def nbd_stop(self):
@@ -504,7 +510,7 @@ def clear_leftover(mon):
         mon("blockdev-del", **{"node-name": TARGET})
 
 
-def run_backup(mon, src, part, size, progress, poll=2.0, clock=time.time, sleep=time.sleep, nbd=None):
+def run_backup(mon, src, part, size, progress, poll=2.0, clock=time.time, sleep=time.sleep, nbd=None, max_mbps=0):
     """Point-in-time copy of node `src` into the (existing, sized) file `part`,
     or (nbd = (ip, port)) into the NBD export of it (TLS only site)."""
     clear_leftover(mon)
@@ -516,8 +522,10 @@ def run_backup(mon, src, part, size, progress, poll=2.0, clock=time.time, sleep=
     mon("blockdev-add", **{"node-name": TARGET, "driver": "raw",
                            "detect-zeroes": "unmap", "discard": "unmap", "file": f})
     try:
-        mon("blockdev-backup", **{"job-id": JOB, "device": src, "target": TARGET,
-                                  "sync": "full", "auto-dismiss": False})
+        job = {"job-id": JOB, "device": src, "target": TARGET, "sync": "full", "auto-dismiss": False}
+        if max_mbps and max_mbps > 0:
+            job["speed"] = int(max_mbps * 1048576)     # bytes per second
+        mon("blockdev-backup", **job)
         t0 = clock()
         samples = []
         last = None
@@ -554,7 +562,7 @@ def run_backup(mon, src, part, size, progress, poll=2.0, clock=time.time, sleep=
 
 
 def take_seed(nd, mon, sh, key, size, info, progress, clock=time.time, sleep=time.sleep, poll=2.0, owner=None,
-              remote=None, forward=None):
+              remote=None, forward=None, max_mbps=SEED_MAX_MBPS):
     """One seed into node dir nd. `sh` runs a shell script where the disk is
     (the host): it creates, syncs and renames the file, so the .raw only ever
     appears complete. Returns the final .raw path.
@@ -581,7 +589,8 @@ def take_seed(nd, mon, sh, key, size, info, progress, clock=time.time, sleep=tim
                      else "starting QEMU backup through this manager (the host has no share)", total=size)
         try:
             t_point = run_backup(mon, source_node(mon, key), part, size, progress, poll=poll, clock=clock,
-                                 sleep=sleep, nbd=nbd)
+                                 sleep=sleep, nbd=nbd,
+                                 max_mbps=max_mbps if remote else 0)
         finally:
             if remote:
                 forward.stop()
@@ -597,6 +606,15 @@ def take_seed(nd, mon, sh, key, size, info, progress, clock=time.time, sleep=tim
             pass
         raise
     return final, t_point
+
+
+def seed_max_mbps(conf):
+    """Cap for a seed written by this manager (NBD path), from rkcdp.conf."""
+    try:
+        v = float(conf.get("seed_max_mbps", SEED_MAX_MBPS))
+    except (TypeError, ValueError):
+        return SEED_MAX_MBPS
+    return v if v > 0 else 0
 
 
 MANAGER_VERSION = os.environ.get("KVMDR_VERSION_FILE", "/opt/kvmdr/VERSION")
@@ -693,7 +711,7 @@ def main():
         sh = (lambda s: nbd_store.sh(s, timeout=600)) if nbd_store else (lambda s: host_sh(host, s, timeout=600))
         final, t_point = take_seed(nd, mon, sh, key, size, info, progress,
                                    owner=qemu_owner(host, vmid) if is_ovirt(vmid) and not nbd_store else None,
-                                   remote=nbd_store, forward=forward)
+                                   remote=nbd_store, forward=forward, max_mbps=seed_max_mbps(conf))
         progress("done", 100, "seed taken %s" % time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(t_point)),
                  file=os.path.basename(final), seed_time=t_point, host=host, vmid=vmid, total=size)
         return 0

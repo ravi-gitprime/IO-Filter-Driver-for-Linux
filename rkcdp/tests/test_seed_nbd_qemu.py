@@ -226,15 +226,27 @@ def local_mode(style):
         T.run_backup = wrapped
         fw = T.HostRelay("127.0.0.1", "127.0.0.1")
         msgs = []
+        jobs = []
+
+        def mon_rec(cmd, **args):
+            if cmd == "blockdev-backup":
+                jobs.append(args)
+            if cmd == "query-jobs" and jobs:
+                # 3.2-62: QEMU itself holds the job to the cap
+                b = [j for j in (mon("query-block-jobs") or []) if j.get("device") == T.JOB]
+                if b:
+                    jobs[0]["qemu_speed"] = b[0].get("speed")
+            return mon(cmd, **args)
         try:
-            final, _ = T.take_seed(nd, mon, lambda s: store.sh(s), "scsi0", 384 << 20, {"node": "tgt1"},
+            final, _ = T.take_seed(nd, mon_rec, lambda s: store.sh(s), "scsi0", 384 << 20, {"node": "tgt1"},
                                    lambda *a, **k: msgs.append(a[2] if len(a) > 2 else k.get("msg", "")),
-                                   poll=0.05, remote=store, forward=fw)
+                                   poll=0.05, remote=store, forward=fw, max_mbps=64)
         finally:
             T.run_backup = orig
         assert open(final, "rb").read() == before["img"], "local NBD seed is not the disk at the job's start"
         assert not nbd_running() and fw.srv is None
         assert any("through this manager" in (m or "") for m in msgs), msgs
+        assert jobs and jobs[0]["speed"] == 64 << 20 and jobs[0].get("qemu_speed") == 64 << 20, jobs
         print("ok %-8s local NBD (share here, host without it): seed == disk; strangers refused" % style)
     finally:
         try:
@@ -244,6 +256,18 @@ def local_mode(style):
         q.wait()
         subprocess.run(["bash", "-c", "kill $(cat %s) 2>/dev/null" % T.NBD_PID])
         shutil.rmtree(tmp)
+
+
+def cap():
+    """3.2-62: the cap comes from rkcdp.conf; 0 turns it off; a bad value
+    keeps the default. qemu-nbd writes through."""
+    assert T.seed_max_mbps({}) == T.SEED_MAX_MBPS == 100
+    assert T.seed_max_mbps({"seed_max_mbps": 40}) == 40
+    assert T.seed_max_mbps({"seed_max_mbps": 0}) == 0
+    assert T.seed_max_mbps({"seed_max_mbps": "x"}) == 100
+    src = open(os.path.join(os.path.dirname(HERE), "rkcdp-seed.py")).read()
+    assert "--cache=writethrough" in src and "--cache=writeback" not in src
+    print("ok cap: seed_max_mbps from rkcdp.conf, qemu-nbd writes through")
 
 
 def where():
@@ -280,6 +304,7 @@ def offsite():
 if __name__ == "__main__":
     offsite()
     where()
+    cap()
     for style in ("drive", "blockdev"):
         run(style)
         local_mode(style)
