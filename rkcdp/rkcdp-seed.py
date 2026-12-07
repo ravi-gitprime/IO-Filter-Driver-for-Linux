@@ -25,6 +25,14 @@ The seed is crash-consistent (as after a power cut at the job's start):
 ext4 replays its journal, Postgres its WAL. A rebuilt node then rejoins
 the live primary as a standby (kvmdr-db-fence / heal-standby).
 
+At the TLS only site (KVMDR 3.2-58) the manager and its host have no
+share: the share is at the other manager. QEMU's backup job then writes to
+an NBD export of the .part that the other manager serves (qemu-nbd on its
+127.0.0.1:10810), reached through this manager (kvmdr-receiver
+--seed-forward, which takes only this host) and port 8445. seed.json, the
+meta and the rename happen on the other manager over ssh (itself through
+8445). One port between the sites, no shared storage.
+
   rkcdp-seed [--root DIR] [--host IP --vmid N|UUID]   (both auto-detected)
   rkcdp-seed --status                             print seed.json
 """
@@ -50,6 +58,13 @@ LOCK = "/run/rkcdp-seed.lock"
 JOB = "rkcdp-seed"
 TARGET = "rkcdp-seed-target"
 SSH = ["ssh", "-o", "StrictHostKeyChecking=no", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8"]
+# 3.2-58: the TLS only site
+SHARE_STATE = os.environ.get("KVMDR_SHARE_STATE", "/var/lib/kvmdr/share-access.json")
+RECEIVER = os.environ.get("KVMDR_RECEIVER", "/opt/kvmdr/kvmdr-receiver")
+NBD_PORT = 10810            # qemu-nbd on the other manager, 127.0.0.1 only (kvmdr-receiver SEED_NBD_PORT)
+FWD_PORT = 10811            # this manager, for its own host: into 8445
+NBD_PID = "/run/rkcdp-seed-nbd.pid"
+NBD_EXPORT = "seed"
 
 
 def log(msg):
@@ -68,6 +83,86 @@ def host_sh(host, script, timeout=120):
     if r.returncode != 0:
         raise RuntimeError("on %s: %s" % (host, (r.stderr or r.stdout).strip()[-400:]))
     return r.stdout
+
+
+def offsite_peer(path=None):
+    """The other manager when this one is at the TLS only site (the share is
+    there, not here), from the state kvmdr-receiver writes each minute."""
+    st = S.load_json(path or SHARE_STATE, {}) or {}
+    return st.get("peer") if st.get("offsite") is True and st.get("peer") else None
+
+
+def src_ip_towards(ip):
+    """This manager's address on the way to ip (the host connects back to it)."""
+    out = subprocess.run(["ip", "-4", "route", "get", ip], capture_output=True, text=True, timeout=5).stdout
+    m = re.search(r"\bsrc (\d+\.\d+\.\d+\.\d+)", out)
+    if not m:
+        raise RuntimeError("no route to host %s" % ip)
+    return m.group(1)
+
+
+class Remote:
+    """Files on the other manager's share, over ssh (TLS only: through 8445)."""
+
+    def __init__(self, peer, run_sh=None):
+        self.peer = peer
+        self.sh = run_sh or (lambda script, timeout=120: host_sh(peer, script, timeout=timeout))
+
+    def write_json(self, path, obj):
+        data = base64.b64encode(json.dumps(obj, indent=1).encode()).decode()
+        q = shlex.quote
+        self.sh("set -e; mkdir -p %s; echo %s | base64 -d > %s; mv -f %s %s"
+                % (q(os.path.dirname(path)), data, q(path + ".tmp"), q(path + ".tmp"), q(path)), timeout=60)
+
+    def exists(self, path):
+        return "yes" in self.sh("test -e %s && echo yes || true" % shlex.quote(path), timeout=60)
+
+    def isdir(self, path):
+        return "yes" in self.sh("test -d %s && echo yes || true" % shlex.quote(path), timeout=60)
+
+    def nbd_start(self, part):
+        """qemu-nbd serving part on 127.0.0.1:NBD_PORT (an old one stopped first)."""
+        self.nbd_stop()
+        self.sh("set -e; qemu-nbd --fork --persistent --pid-file=%s -f raw -b 127.0.0.1 -p %d -x %s "
+                "--cache=writeback --discard=unmap --detect-zeroes=unmap %s"
+                % (NBD_PID, NBD_PORT, NBD_EXPORT, shlex.quote(part)), timeout=60)
+
+    def nbd_stop(self):
+        """qemu-nbd flushes the file on SIGTERM; wait until it is gone."""
+        self.sh("p=$(cat %s 2>/dev/null) || exit 0; kill $p 2>/dev/null || true; "
+                "for i in $(seq 1 100); do kill -0 $p 2>/dev/null || break; sleep 0.2; done; rm -f %s"
+                % (NBD_PID, NBD_PID), timeout=60)
+
+
+class SeedForward:
+    """kvmdr-receiver --seed-forward: bind_ip:FWD_PORT here, for this host
+    only, into the other manager's NBD_PORT through 8445."""
+
+    def __init__(self, bind_ip, host_ip, popen=subprocess.Popen):
+        self.bind_ip, self.host_ip, self.popen = bind_ip, host_ip, popen
+        self.p = None
+
+    def start(self):
+        self.p = self.popen([RECEIVER, "--seed-forward", self.bind_ip, str(FWD_PORT), self.host_ip],
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        line = self.p.stdout.readline()
+        if not line.startswith("READY"):
+            err = ""
+            try:
+                self.p.kill()
+                err = (self.p.stderr.read() or "").strip()[-300:]
+            except Exception:
+                pass
+            raise RuntimeError("seed forward through 8445 did not start: %s" % (err or line.strip() or "no answer"))
+        return self
+
+    def stop(self):
+        if self.p and self.p.poll() is None:
+            self.p.terminate()
+            try:
+                self.p.wait(timeout=10)
+            except Exception:
+                self.p.kill()
 
 
 class HostMonitor:
@@ -284,14 +379,17 @@ def clear_leftover(mon):
         mon("blockdev-del", **{"node-name": TARGET})
 
 
-def run_backup(mon, src, part, size, progress, poll=2.0, clock=time.time, sleep=time.sleep):
-    """Point-in-time copy of node `src` into the (existing, sized) file `part`."""
+def run_backup(mon, src, part, size, progress, poll=2.0, clock=time.time, sleep=time.sleep, nbd=None):
+    """Point-in-time copy of node `src` into the (existing, sized) file `part`,
+    or (nbd = (ip, port)) into the NBD export of it (TLS only site)."""
     clear_leftover(mon)
     # zero blocks become holes as they are written (detect-zeroes=unmap): the
     # seed is sparse from the start, with no second pass over the share
+    f = ({"driver": "nbd", "server": {"type": "inet", "host": nbd[0], "port": str(nbd[1])},
+          "export": NBD_EXPORT, "discard": "unmap"} if nbd else
+         {"driver": "file", "filename": part, "discard": "unmap"})
     mon("blockdev-add", **{"node-name": TARGET, "driver": "raw",
-                           "detect-zeroes": "unmap", "discard": "unmap",
-                           "file": {"driver": "file", "filename": part, "discard": "unmap"}})
+                           "detect-zeroes": "unmap", "discard": "unmap", "file": f})
     try:
         mon("blockdev-backup", **{"job-id": JOB, "device": src, "target": TARGET,
                                   "sync": "full", "auto-dismiss": False})
@@ -330,12 +428,17 @@ def run_backup(mon, src, part, size, progress, poll=2.0, clock=time.time, sleep=
     return t0
 
 
-def take_seed(nd, mon, sh, key, size, info, progress, clock=time.time, sleep=time.sleep, poll=2.0, owner=None):
+def take_seed(nd, mon, sh, key, size, info, progress, clock=time.time, sleep=time.sleep, poll=2.0, owner=None,
+              remote=None, forward=None):
     """One seed into node dir nd. `sh` runs a shell script where the disk is
     (the host): it creates, syncs and renames the file, so the .raw only ever
-    appears complete. Returns the final .raw path."""
+    appears complete. Returns the final .raw path.
+    remote (TLS only site): the share is at the other manager; `sh` runs
+    there, qemu-nbd serves the .part, `forward` carries QEMU to it."""
+    exists = remote.exists if remote else os.path.exists
+    write_json = remote.write_json if remote else S.write_json
     t = int(clock())
-    while os.path.exists(os.path.join(nd, "seed-%d.raw" % t)) or os.path.exists(os.path.join(nd, "seed-%d.raw.part" % t)):
+    while exists(os.path.join(nd, "seed-%d.raw" % t)) or exists(os.path.join(nd, "seed-%d.raw.part" % t)):
         t += 1
     part = os.path.join(nd, "seed-%d.raw.part" % t)
     final = os.path.join(nd, "seed-%d.raw" % t)
@@ -344,10 +447,22 @@ def take_seed(nd, mon, sh, key, size, info, progress, clock=time.time, sleep=tim
        + ("; chown %s %s; chmod 0660 %s" % (owner, part, part) if owner else ""))
     try:
         progress("copy", 0, "starting QEMU backup", total=size)
-        t_point = run_backup(mon, source_node(mon, key), part, size, progress, poll=poll, clock=clock, sleep=sleep)
+        nbd = None
+        if remote:
+            remote.nbd_start(part)
+            forward.start()
+            nbd = (forward.bind_ip, FWD_PORT)
+            progress("copy", 0, "starting QEMU backup through 8445 to %s" % remote.peer, total=size)
+        try:
+            t_point = run_backup(mon, source_node(mon, key), part, size, progress, poll=poll, clock=clock,
+                                 sleep=sleep, nbd=nbd)
+        finally:
+            if remote:
+                forward.stop()
+                remote.nbd_stop()          # flushes the .part
         progress("finish", 100, "syncing to storage")
         meta = dict(info, time=t_point, size=size, file=os.path.basename(final))
-        S.write_json(os.path.join(nd, "seed-%d.json" % t), meta)
+        write_json(os.path.join(nd, "seed-%d.json" % t), meta)
         sh("set -e; sync %s; mv -n %s %s; test -f %s" % (part, part, final, final))
     except BaseException:
         try:
@@ -384,11 +499,18 @@ def main():
     nd = os.path.join(root, node)
     seed_json = os.path.join(nd, "seed.json")
 
+    peer = offsite_peer()
+    remote = Remote(peer) if peer else None
+
     if a.status:
+        if remote:
+            print(remote.sh("cat %s 2>/dev/null || echo '{}'" % shlex.quote(seed_json)))
+            return 0
         print(json.dumps(S.load_json(seed_json, {"phase": "none"}), indent=1))
         return 0
 
-    os.makedirs(nd, exist_ok=True)
+    if not remote:
+        os.makedirs(nd, exist_ok=True)
     lockf = open(LOCK, "w")
     try:
         fcntl.flock(lockf, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -401,7 +523,7 @@ def main():
         d = {"phase": phase, "percent": pct, "msg": msg, "time": time.time(), "started": started,
              "node": node, "pid": os.getpid()}
         d.update(kw)
-        S.write_json(seed_json, d)
+        (remote.write_json if remote else S.write_json)(seed_json, d)
         log("%s %s%s" % (phase, ("%d%% " % pct) if pct is not None else "", msg))
 
     try:
@@ -417,7 +539,13 @@ def main():
         if not host or not vmid:
             raise RuntimeError("could not find a VM with this node's SMBIOS uuid on any host in %s" % HOSTS_FILE)
         vconf, key = vm_config(host, vmid)
-        if "ok" not in host_sh(host, "test -d %s && echo ok || true" % root):
+        forward = None
+        if remote:
+            # TLS only site: neither this manager nor its host has the share
+            if not remote.isdir(root):
+                raise RuntimeError("the other manager %s cannot see %s (its repository is not mounted)" % (peer, root))
+            forward = SeedForward(src_ip_towards(host), host)
+        elif "ok" not in host_sh(host, "test -d %s && echo ok || true" % root):
             raise RuntimeError("host %s cannot see %s (replication share not mounted there)" % (host, root))
         mon = monitor(host, vmid)
         blk = next(b for b in (mon("query-block") or []) if (b.get("inserted") or {}).get("node-name") == source_node(mon, key))
@@ -428,8 +556,10 @@ def main():
                 # the running version to tell whether a reseed is needed
                 "version": manager_version()}
         progress("locate", 0, "VM %s on %s, disk %s" % (vmid, host, key), host=host, vmid=vmid, total=size)
-        final, t_point = take_seed(nd, mon, lambda s: host_sh(host, s, timeout=600), key, size, info, progress,
-                                   owner=qemu_owner(host, vmid) if is_ovirt(vmid) else None)
+        sh = (lambda s: remote.sh(s, timeout=600)) if remote else (lambda s: host_sh(host, s, timeout=600))
+        final, t_point = take_seed(nd, mon, sh, key, size, info, progress,
+                                   owner=qemu_owner(host, vmid) if is_ovirt(vmid) and not remote else None,
+                                   remote=remote, forward=forward)
         progress("done", 100, "seed taken %s" % time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(t_point)),
                  file=os.path.basename(final), seed_time=t_point, host=host, vmid=vmid, total=size)
         return 0
