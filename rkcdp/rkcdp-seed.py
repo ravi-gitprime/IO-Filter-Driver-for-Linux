@@ -488,7 +488,15 @@ class ZeroSkipWriter:
                         elif typ in (NBD_CMD_WRITE_ZEROES, NBD_CMD_TRIM):
                             self._zero(off, ln)
                         elif typ == NBD_CMD_FLUSH:
-                            os.fsync(self.fd)
+                            # 3.2-75: answered at once, no fsync here. QEMU
+                            # sends this at the end of the backup and holds the
+                            # VM's own disk until it is answered: on 8 Dec 2026
+                            # targetga32 (its writer inside itself, the fsync
+                            # through gocryptfs to the Pi) froze for 11 minutes.
+                            # The seed is made durable after QEMU lets go: the
+                            # writer fsyncs when it stops (close), and the .part
+                            # is synced again before it becomes the .raw.
+                            pass
                         else:
                             err = EINVAL
                     except OSError as e:
@@ -882,6 +890,13 @@ def take_seed(nd, mon, sh, key, size, info, progress, clock=time.time, sleep=tim
     return final, t_point
 
 
+def clear_leftovers_script(nd):
+    q = shlex.quote(nd)
+    return ("cd %s 2>/dev/null || exit 0; rm -f seed-*.raw.part; "
+            "for j in seed-*.json; do [ -e \"$j\" ] || continue; "
+            "[ -e \"${j%%.json}.raw\" ] || rm -f \"$j\"; done" % q)
+
+
 def seed_max_mbps(conf):
     """Cap for a seed written by this manager (NBD path), from rkcdp.conf."""
     try:
@@ -978,6 +993,10 @@ def _main(a, conf, root, node, nd, seed_json, here, peer, remote):
 
     try:
         progress("locate", None, "finding this VM on its host")
+        # 3.2-75: what an earlier seed of this node left (a VM frozen or reset
+        # mid copy, a killed run): its .part, and metadata without a seed.
+        # This node's seed lock is held, so no other seed of it is running.
+        (remote.sh if remote else local_sh)(clear_leftovers_script(nd), timeout=120)
         host, vmid = a.host, a.vmid
         if vmid and vmid.isdigit():
             vmid = int(vmid)
