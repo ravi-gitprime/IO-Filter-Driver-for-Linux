@@ -581,13 +581,16 @@ def take_seed(nd, mon, sh, key, size, info, progress, clock=time.time, sleep=tim
     try:
         progress("copy", 0, "starting QEMU backup", total=size)
         nbd = None
-        if remote:
-            remote.nbd_start(part)
-            forward.start()
-            nbd = (forward.bind_ip, FWD_PORT)
-            progress("copy", 0, ("starting QEMU backup through 8445 to %s" % remote.peer) if remote.peer
-                     else "starting QEMU backup through this manager (the host has no share)", total=size)
         try:
+            # 3.2-65: inside the try: a forward that fails to start must not
+            # leave qemu-nbd running on the other manager (8 Dec 2026,
+            # targetga32: it kept serving a .part already deleted)
+            if remote:
+                remote.nbd_start(part)
+                forward.start()
+                nbd = (forward.bind_ip, FWD_PORT)
+                progress("copy", 0, ("starting QEMU backup through 8445 to %s" % remote.peer) if remote.peer
+                         else "starting QEMU backup through this manager (the host has no share)", total=size)
             t_point = run_backup(mon, source_node(mon, key), part, size, progress, poll=poll, clock=clock,
                                  sleep=sleep, nbd=nbd,
                                  max_mbps=max_mbps if remote else 0)

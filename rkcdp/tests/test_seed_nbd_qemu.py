@@ -258,6 +258,37 @@ def local_mode(style):
         shutil.rmtree(tmp)
 
 
+def no_leak():
+    """3.2-65: the seed forward fails to start (8 Dec 2026: the receiver's
+    argument bug): qemu-nbd is stopped and the .part removed, nothing left."""
+    tmp = tempfile.mkdtemp(dir=os.environ.get("TMPDIR"))
+    T.NBD_PID = os.path.join(tmp, "nbd.pid")
+    T.NBD_PORT, T.FWD_PORT = free_port(), free_port()
+    try:
+        nd = os.path.join(tmp, "replication", "_kvmdr", "rkcdp", "src1")
+        os.makedirs(nd)
+        store = T.Remote(None, run_sh=T.local_sh)
+
+        class BadForward:
+            bind_ip = "127.0.0.1"
+            def start(self):
+                raise RuntimeError("seed forward through 8445 did not start: ValueError")
+            def stop(self):
+                pass
+        try:
+            T.take_seed(nd, lambda *a, **k: [], lambda s: store.sh(s), "scsi0", 64 << 20, {"node": "src1"},
+                        lambda *a, **k: None, poll=0.05, remote=store, forward=BadForward())
+            assert False, "must raise"
+        except RuntimeError as e:
+            assert "did not start" in str(e)
+        assert not nbd_running(), "qemu-nbd left running after the forward failed"
+        assert not [f for f in os.listdir(nd) if f.endswith(".part")], os.listdir(nd)
+        print("ok no-leak: forward failed to start: qemu-nbd stopped, .part removed")
+    finally:
+        subprocess.run(["bash", "-c", "kill $(cat %s) 2>/dev/null" % T.NBD_PID])
+        shutil.rmtree(tmp)
+
+
 def cap():
     """3.2-62: the cap comes from rkcdp.conf; 0 turns it off; a bad value
     keeps the default. qemu-nbd writes through."""
@@ -305,6 +336,7 @@ if __name__ == "__main__":
     offsite()
     where()
     cap()
+    no_leak()
     for style in ("drive", "blockdev"):
         run(style)
         local_mode(style)
