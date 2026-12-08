@@ -289,6 +289,34 @@ def no_leak():
         shutil.rmtree(tmp)
 
 
+def heartbeat():
+    """3.2-67: a slow seed (1% of 40 GB takes 100 s here) still writes
+    seed.json at least every HEARTBEAT_SEC; the console calls one silent
+    for 60 s dead."""
+    t, done, started, total = [0.0], [0], [False], 40 << 30
+
+    def mon(cmd, **k):
+        if cmd == "blockdev-backup":
+            started[0] = True
+            return {}
+        if cmd == "query-jobs":
+            if not started[0]:
+                return []
+            done[0] += int(total * 0.001)
+            st = "concluded" if done[0] >= total * 0.02 else "running"
+            return [{"id": T.JOB, "current-progress": done[0] if st == "running" else total,
+                     "total-progress": total, "status": st}]
+        if cmd == "query-named-block-nodes":
+            return []
+        return {}
+    writes = []
+    T.run_backup(mon, "src", "/x", total, lambda ph, pct, msg, **kw: writes.append(t[0]), poll=10,
+                 clock=lambda: t[0], sleep=lambda s: t.__setitem__(0, t[0] + 10))
+    gap = max(b - a for a, b in zip(writes, writes[1:]))
+    assert gap <= T.HEARTBEAT_SEC + 10 < 60, gap
+    print("ok heartbeat: slow seed writes seed.json every %d s at most" % gap)
+
+
 def cap():
     """3.2-62: the cap comes from rkcdp.conf; 0 turns it off; a bad value
     keeps the default. qemu-nbd writes through."""
@@ -336,6 +364,7 @@ if __name__ == "__main__":
     offsite()
     where()
     cap()
+    heartbeat()
     no_leak()
     for style in ("drive", "blockdev"):
         run(style)

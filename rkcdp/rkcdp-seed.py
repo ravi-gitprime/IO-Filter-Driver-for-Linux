@@ -79,6 +79,7 @@ NBD_EXPORT = "seed"
 # share. The job is capped (rkcdp.conf seed_max_mbps, 0 = no cap) and
 # qemu-nbd writes through, so the manager never holds more than in flight.
 SEED_MAX_MBPS = 100
+HEARTBEAT_SEC = 15          # seed.json at least this often while copying
 
 
 def log(msg):
@@ -529,6 +530,7 @@ def run_backup(mon, src, part, size, progress, poll=2.0, clock=time.time, sleep=
         t0 = clock()
         samples = []
         last = None
+        last_write = clock()
         while True:
             j = next((x for x in (mon("query-jobs") or []) if x.get("id") == JOB), None)
             if j is None:
@@ -545,7 +547,11 @@ def run_backup(mon, src, part, size, progress, poll=2.0, clock=time.time, sleep=
             rate = (samples[-1][1] - samples[0][1]) / (samples[-1][0] - samples[0][0]) \
                 if len(samples) > 1 and samples[-1][0] > samples[0][0] else 0.0
             pct = int(done * 100 / total) if total else 0
-            if pct != last:
+            # 3.2-67: also every HEARTBEAT_SEC. The console takes a seed.json
+            # older than 60 s for a dead seed; at the speed of a WAN or a
+            # slow share 1% of a 40 GB disk takes longer than that
+            if pct != last or now - last_write >= HEARTBEAT_SEC:
+                last_write = now
                 progress("copy", pct, "copying disk (point in time %s)" % time.strftime(
                     "%H:%M:%S", time.localtime(t0)), done=done, total=total,
                     mbps=round(rate / 1048576, 1), eta_sec=int((total - done) / rate) if rate > 0 else None)
