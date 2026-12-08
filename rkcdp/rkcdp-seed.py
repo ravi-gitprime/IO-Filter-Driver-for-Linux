@@ -241,13 +241,63 @@ def src_ip_towards(ip):
     return m.group(1)
 
 
+PEER_CONNECT_SEC = 30       # 3.2-72: was 8 (SSH); 8445 is busy with the seed itself
+PEER_TRIES = 4
+PEER_CTL = "/run/rkcdp-seed-ssh-%C"
+
+
 class Remote:
     """Files on the share where it is: the other manager over ssh (TLS only:
-    through 8445), or (peer None, run_sh local_sh) this manager."""
+    through 8445), or (peer None, run_sh local_sh) this manager.
+    3.2-72: one ssh connection for the whole seed (open/close), and calls
+    retried when ssh itself fails. On 8 Dec 2026 each progress write opened
+    a new ssh through 8445 while 8445 carried the seed; one of them took more
+    than 8 s for its banner and that alone failed the seed at 2%."""
 
-    def __init__(self, peer, run_sh=None):
-        self.peer = peer
-        self.sh = run_sh or (lambda script, timeout=120: host_sh(peer, script, timeout=timeout))
+    def __init__(self, peer, run_sh=None, sleep=time.sleep):
+        self.peer, self.master, self._sleep = peer, False, sleep
+        self.sh = run_sh or self._peer_sh
+
+    def _ssh_cmd(self, *extra):
+        return (["ssh", "-o", "StrictHostKeyChecking=no", "-o", "BatchMode=yes",
+                 "-o", "ConnectTimeout=%d" % PEER_CONNECT_SEC, "-o", "ServerAliveInterval=15",
+                 "-o", "ServerAliveCountMax=4", "-o", "ControlPath=" + PEER_CTL]
+                + list(extra) + ["root@%s" % self.peer])
+
+    def open(self):
+        """Start the shared connection (best effort: without it every call
+        still connects on its own, with retries)."""
+        r = subprocess.run(self._ssh_cmd("-M", "-N", "-f", "-o", "ControlPersist=600"),
+                           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                           timeout=PEER_CONNECT_SEC * 2)
+        self.master = r.returncode == 0
+        if not self.master:
+            log("no shared ssh connection to %s (each call connects on its own)" % self.peer)
+        return self
+
+    def close(self):
+        if self.master:
+            subprocess.run(self._ssh_cmd("-O", "exit"), stdin=subprocess.DEVNULL,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)
+            self.master = False
+
+    def _peer_sh(self, script, timeout=120):
+        b = base64.b64encode(script.encode()).decode()
+        cmd = self._ssh_cmd("-o", "ControlMaster=no") + ["echo %s | base64 -d | bash" % b]
+        err = ""
+        for i in range(PEER_TRIES):
+            try:
+                r = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout)
+            except subprocess.TimeoutExpired:
+                raise RuntimeError("on %s: no answer in %d s" % (self.peer, timeout))
+            if r.returncode != 255:          # ran there (255: ssh itself failed)
+                if r.returncode != 0:
+                    raise RuntimeError("on %s: %s" % (self.peer, (r.stderr or r.stdout).strip()[-400:]))
+                return r.stdout
+            err = (r.stderr or "").strip()[-400:]
+            log("ssh to %s failed (try %d of %d): %s" % (self.peer, i + 1, PEER_TRIES, err))
+            self._sleep(5 * (i + 1))
+        raise RuntimeError("on %s: %s" % (self.peer, err))
 
     def write_json(self, path, obj):
         data = base64.b64encode(json.dumps(obj, indent=1).encode()).decode()
@@ -821,7 +871,8 @@ def take_seed(nd, mon, sh, key, size, info, progress, clock=time.time, sleep=tim
         progress("finish", 100, "syncing to storage")
         meta = dict(info, time=t_point, size=size, file=os.path.basename(final))
         write_json(os.path.join(nd, "seed-%d.json" % t), meta)
-        sh("set -e; sync %s; mv -n %s %s; test -f %s" % (part, part, final, final))
+        # 3.2-72: may run twice (retried after a dropped connection)
+        sh("set -e; if [ -f %s ]; then sync %s; mv -n %s %s; fi; test -f %s" % (part, part, part, final, final))
     except BaseException:
         try:
             sh("rm -f %s" % part)
@@ -877,7 +928,18 @@ def main():
     if peer is None and not here:
         log("no share on this manager and no other manager known (%s)" % KVMDR_CONF)
         return 1
-    remote = Remote(peer) if peer else None
+    remote = Remote(peer).open() if peer else None
+    try:
+        return _main(a, conf, root, node, nd, seed_json, here, peer, remote)
+    finally:
+        if remote:
+            remote.close()
+
+
+PROGRESS_GRACE_SEC = 300    # 3.2-72: progress writes may fail this long before the seed gives up
+
+
+def _main(a, conf, root, node, nd, seed_json, here, peer, remote):
 
     if a.status:
         if remote:
@@ -896,12 +958,23 @@ def main():
         return 2
     started = time.time()
 
+    last_ok = [time.time()]
+
     def progress(phase, pct=None, msg="", **kw):
         d = {"phase": phase, "percent": pct, "msg": msg, "time": time.time(), "started": started,
              "node": node, "pid": os.getpid()}
         d.update(kw)
-        (remote.write_json if remote else S.write_json)(seed_json, d)
         log("%s %s%s" % (phase, ("%d%% " % pct) if pct is not None else "", msg))
+        try:
+            (remote.write_json if remote else S.write_json)(seed_json, d)
+            last_ok[0] = time.time()
+        except Exception as e:
+            # 3.2-72: a progress write that fails does not stop the copy
+            log("progress not written: %s" % e)
+            if phase not in ("failed", "done") and time.time() - last_ok[0] > PROGRESS_GRACE_SEC:
+                raise RuntimeError("progress could not be written for %d s: %s" % (PROGRESS_GRACE_SEC, e))
+            if phase == "done":
+                raise
 
     try:
         progress("locate", None, "finding this VM on its host")
