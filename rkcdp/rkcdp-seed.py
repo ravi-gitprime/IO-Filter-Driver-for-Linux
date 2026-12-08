@@ -78,7 +78,13 @@ NBD_EXPORT = "seed"
 # unthrottled and qemu-nbd (cache=writeback) piled dirty pages on a slow NFS
 # share. The job is capped (rkcdp.conf seed_max_mbps, 0 = no cap) and
 # qemu-nbd writes through, so the manager never holds more than in flight.
-SEED_MAX_MBPS = 100
+SEED_MAX_MBPS = 30
+# 3.2-71: 30, was 100. Skipping zeros (3.2-69) took away the brake the slow
+# share had been: the backup then read the manager's own disk on its host as
+# fast as it could (102 MB/s). On 8 Dec 2026 that starved the running
+# manager's own disk (same host disk, a USB drive on pve): its root journal,
+# swap and every process blocked for minutes and targetga32 hung. The seeds
+# that ran fine had run at 20 to 30 MB/s.
 HEARTBEAT_SEC = 15
 # the writer on the manager that has the share (this program, installed by
 # rkcdp-setup on both managers)

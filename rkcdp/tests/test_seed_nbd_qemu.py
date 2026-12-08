@@ -357,10 +357,10 @@ def writer():
 def cap():
     """3.2-62: the cap comes from rkcdp.conf; 0 turns it off; a bad value
     keeps the default. qemu-nbd writes through."""
-    assert T.seed_max_mbps({}) == T.SEED_MAX_MBPS == 100
+    assert T.seed_max_mbps({}) == T.SEED_MAX_MBPS == 30
     assert T.seed_max_mbps({"seed_max_mbps": 40}) == 40
     assert T.seed_max_mbps({"seed_max_mbps": 0}) == 0
-    assert T.seed_max_mbps({"seed_max_mbps": "x"}) == 100
+    assert T.seed_max_mbps({"seed_max_mbps": "x"}) == 30
     src = open(os.path.join(os.path.dirname(HERE), "rkcdp-seed.py")).read()
     assert "os.fdatasync(self.fd)" in src and "SYNC_EVERY = 64 << 20" in src
     print("ok cap: seed_max_mbps from rkcdp.conf, the writer syncs every 64 MiB")
