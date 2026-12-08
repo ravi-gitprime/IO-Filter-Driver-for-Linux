@@ -79,7 +79,10 @@ NBD_EXPORT = "seed"
 # share. The job is capped (rkcdp.conf seed_max_mbps, 0 = no cap) and
 # qemu-nbd writes through, so the manager never holds more than in flight.
 SEED_MAX_MBPS = 100
-HEARTBEAT_SEC = 15          # seed.json at least this often while copying
+HEARTBEAT_SEC = 15
+# the writer on the manager that has the share (this program, installed by
+# rkcdp-setup on both managers)
+NBD_SERVE_CMD = [os.environ.get("RKCDP_SEED_BIN", "/opt/rkcdp/rkcdp-seed")]          # seed.json at least this often while copying
 
 
 def log(msg):
@@ -253,17 +256,222 @@ class Remote:
         return "yes" in self.sh("test -d %s && echo yes || true" % shlex.quote(path), timeout=60)
 
     def nbd_start(self, part):
-        """qemu-nbd serving part on 127.0.0.1:NBD_PORT (an old one stopped first)."""
+        """The seed writer serving part on 127.0.0.1:NBD_PORT (an old one stopped first)."""
         self.nbd_stop()
-        self.sh("set -e; qemu-nbd --fork --persistent --pid-file=%s -f raw -b 127.0.0.1 -p %d -x %s "
-                "--cache=writethrough --discard=unmap --detect-zeroes=unmap %s"
-                % (NBD_PID, NBD_PORT, NBD_EXPORT, shlex.quote(part)), timeout=60)
+        # 3.2-69: the seed's own writer (zeros skipped), not qemu-nbd
+        self.sh("set -e; %s --nbd-serve %s --pid-file %s --port %d"
+                % (" ".join(shlex.quote(x) for x in NBD_SERVE_CMD), shlex.quote(part), NBD_PID, NBD_PORT),
+                timeout=60)
 
     def nbd_stop(self):
-        """qemu-nbd flushes the file on SIGTERM; wait until it is gone."""
+        """The writer fsyncs the file on SIGTERM; wait until it is gone."""
         self.sh("p=$(cat %s 2>/dev/null) || exit 0; kill $p 2>/dev/null || true; "
                 "for i in $(seq 1 100); do kill -0 $p 2>/dev/null || break; sleep 0.2; done; rm -f %s"
                 % (NBD_PID, NBD_PID), timeout=60)
+
+
+# ── 3.2-69: the seed's own NBD writer ─────────────────────────────────────
+# The share is encrypted (gocryptfs), which cannot punch holes: every zero
+# QEMU sent (write-zeroes) was written as encrypted zeros, and each 40 GB
+# seed took 41 GB on the share and its full copy time (8 Dec 2026, Pi share
+# at ~25 MB/s). The .part is created empty (truncate: a hole costs nothing),
+# so this writer stores data and skips zeros. A block already written with
+# data and then zeroed again is written as zeros (never assumed empty).
+NBD_MAGIC = 0x4e42444d41474943          # "NBDMAGIC"
+NBD_IHAVEOPT = 0x49484156454F5054       # "IHAVEOPT"
+NBD_OPT_REPLY_MAGIC = 0x3e889045565a9
+NBD_REQUEST_MAGIC = 0x25609513
+NBD_SIMPLE_REPLY_MAGIC = 0x67446698
+NBD_OPT_EXPORT_NAME, NBD_OPT_ABORT, NBD_OPT_INFO, NBD_OPT_GO = 1, 2, 6, 7
+NBD_REP_ACK, NBD_REP_INFO, NBD_REP_ERR_UNSUP = 1, 3, (1 << 31) + 1
+NBD_INFO_EXPORT, NBD_INFO_BLOCK_SIZE = 0, 3
+NBD_FLAG_FIXED_NEWSTYLE, NBD_FLAG_NO_ZEROES = 1, 2
+NBD_FLAG_HAS_FLAGS, NBD_FLAG_SEND_FLUSH, NBD_FLAG_SEND_TRIM, NBD_FLAG_SEND_WRITE_ZEROES = 1, 4, 32, 64
+NBD_CMD_READ, NBD_CMD_WRITE, NBD_CMD_DISC, NBD_CMD_FLUSH, NBD_CMD_TRIM, NBD_CMD_WRITE_ZEROES = 0, 1, 2, 3, 4, 6
+EIO, EINVAL, ENOSPC = 5, 22, 28
+ZB = 65536                              # block granularity of the written map
+SYNC_EVERY = 64 << 20                   # fdatasync after this much data
+
+
+def _recvn(c, n):
+    buf = bytearray(n)
+    v, got = memoryview(buf), 0
+    while got < n:
+        k = c.recv_into(v[got:], n - got)
+        if not k:
+            raise EOFError("client went away")
+        got += k
+    return bytes(buf)
+
+
+class ZeroSkipWriter:
+    """NBD server for one seed file (raw, created empty). Data is written,
+    zeros (WRITE_ZEROES, TRIM, an all-zero WRITE) are skipped where nothing
+    was written before. Threads per connection; os.pread/pwrite."""
+
+    def __init__(self, path, bind="127.0.0.1", port=NBD_PORT, export=NBD_EXPORT):
+        self.path, self.export = path, export
+        self.fd = os.open(path, os.O_RDWR)
+        self.size = os.fstat(self.fd).st_size
+        self.written = set()                 # ZB blocks holding data
+        self.lock = threading.Lock()
+        self.stats = {"data": 0, "skipped": 0}
+        self.unsynced = 0
+        self.srv = socket.socket()
+        self.srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.srv.bind((bind, port))
+        self.srv.listen(8)
+        self.port = self.srv.getsockname()[1]
+        self.stop_ev = threading.Event()
+
+    def serve(self):
+        self.srv.settimeout(1.0)
+        while not self.stop_ev.is_set():
+            try:
+                c, _ = self.srv.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            threading.Thread(target=self._client, args=(c,), daemon=True).start()
+        self.close()
+
+    def close(self):
+        try:
+            os.fsync(self.fd)
+        except OSError:
+            pass
+        try:
+            os.close(self.fd)
+        except OSError:
+            pass
+        try:
+            self.srv.close()
+        except OSError:
+            pass
+
+    def _blocks(self, off, ln):
+        return range(off // ZB, (off + ln + ZB - 1) // ZB)
+
+    def _zero(self, off, ln):
+        """Zeros over [off, off+ln): written only where data was before."""
+        with self.lock:
+            hit = [b for b in self._blocks(off, ln) if b in self.written]
+        for b in hit:
+            s, e = max(off, b * ZB), min(off + ln, (b + 1) * ZB)
+            os.pwrite(self.fd, bytes(e - s), s)
+        self.stats["skipped"] += ln
+
+    def _write(self, off, data):
+        if not data.strip(b"\0"):
+            return self._zero(off, len(data))
+        os.pwrite(self.fd, data, off)
+        with self.lock:
+            self.written.update(self._blocks(off, len(data)))
+            self.stats["data"] += len(data)
+            self.unsynced += len(data)
+            sync = self.unsynced >= SYNC_EVERY
+            if sync:
+                self.unsynced = 0
+        if sync:
+            # 3.2-62's rule kept: the manager never holds more than this in
+            # dirty pages over a slow share (load 17 on targetga32, 7 Dec)
+            os.fdatasync(self.fd)
+
+    def _handshake(self, c):
+        import struct
+        c.sendall(struct.pack(">QQH", NBD_MAGIC, NBD_IHAVEOPT, NBD_FLAG_FIXED_NEWSTYLE | NBD_FLAG_NO_ZEROES))
+        cflags = struct.unpack(">I", _recvn(c, 4))[0]
+        tflags = (NBD_FLAG_HAS_FLAGS | NBD_FLAG_SEND_FLUSH | NBD_FLAG_SEND_TRIM | NBD_FLAG_SEND_WRITE_ZEROES)
+        while True:
+            magic, opt, ln = struct.unpack(">QII", _recvn(c, 16))
+            if magic != NBD_IHAVEOPT:
+                raise EOFError("bad option magic")
+            data = _recvn(c, ln) if ln else b""
+
+            def rep(kind, payload=b""):
+                c.sendall(struct.pack(">QIII", NBD_OPT_REPLY_MAGIC, opt, kind, len(payload)) + payload)
+            if opt == NBD_OPT_EXPORT_NAME:
+                c.sendall(struct.pack(">QH", self.size, tflags) + (b"" if cflags & NBD_FLAG_NO_ZEROES else bytes(124)))
+                return
+            if opt in (NBD_OPT_GO, NBD_OPT_INFO):
+                rep(NBD_REP_INFO, struct.pack(">HQH", NBD_INFO_EXPORT, self.size, tflags))
+                rep(NBD_REP_INFO, struct.pack(">HIII", NBD_INFO_BLOCK_SIZE, 1, 4096, 32 << 20))
+                rep(NBD_REP_ACK)
+                if opt == NBD_OPT_GO:
+                    return
+                continue
+            if opt == NBD_OPT_ABORT:
+                rep(NBD_REP_ACK)
+                raise EOFError("client aborted")
+            rep(NBD_REP_ERR_UNSUP)
+
+    def _client(self, c):
+        import struct
+        c.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        try:
+            self._handshake(c)
+            while True:
+                magic, _flags, typ, handle, off, ln = struct.unpack(">IHHQQI", _recvn(c, 28))
+                if magic != NBD_REQUEST_MAGIC:
+                    return
+                err, out = 0, b""
+                if typ == NBD_CMD_WRITE:
+                    data = _recvn(c, ln)
+                if typ == NBD_CMD_DISC:
+                    return
+                if off + ln > self.size:
+                    err = ENOSPC if typ in (NBD_CMD_WRITE, NBD_CMD_WRITE_ZEROES) else EINVAL
+                else:
+                    try:
+                        if typ == NBD_CMD_READ:
+                            out = os.pread(self.fd, ln, off)
+                            out += bytes(ln - len(out))
+                        elif typ == NBD_CMD_WRITE:
+                            self._write(off, data)
+                        elif typ in (NBD_CMD_WRITE_ZEROES, NBD_CMD_TRIM):
+                            self._zero(off, ln)
+                        elif typ == NBD_CMD_FLUSH:
+                            os.fsync(self.fd)
+                        else:
+                            err = EINVAL
+                    except OSError as e:
+                        err = e.errno or EIO
+                c.sendall(struct.pack(">IIQ", NBD_SIMPLE_REPLY_MAGIC, err, handle) + (out if not err else b""))
+        except (EOFError, OSError):
+            pass
+        finally:
+            try:
+                c.close()
+            except OSError:
+                pass
+
+
+def nbd_serve(path, pid_file, bind="127.0.0.1", port=NBD_PORT):
+    """--nbd-serve: listen, then fork into the background (as qemu-nbd
+    --fork did): the caller returns once the port is open. SIGTERM: fsync
+    and exit."""
+    import signal
+    w = ZeroSkipWriter(path, bind=bind, port=port)
+    pid = os.fork()
+    if pid:
+        with open(pid_file + ".tmp", "w") as f:
+            f.write("%d\n" % pid)
+        os.replace(pid_file + ".tmp", pid_file)
+        return 0
+    os.setsid()
+    # detach from the caller's pipes (ssh / subprocess wait for them to close)
+    dn = os.open(os.devnull, os.O_RDWR)
+    for fd in (0, 1, 2):
+        os.dup2(dn, fd)
+    signal.signal(signal.SIGTERM, lambda *_: w.stop_ev.set())
+    signal.signal(signal.SIGINT, lambda *_: w.stop_ev.set())
+    try:
+        w.serve()
+    finally:
+        log("seed writer: %d MiB data written, %d MiB of zeros skipped"
+            % (w.stats["data"] >> 20, w.stats["skipped"] >> 20))
+        os._exit(0)
 
 
 class SeedForward:
@@ -643,7 +851,12 @@ def main():
     ap.add_argument("--host")
     ap.add_argument("--vmid")
     ap.add_argument("--status", action="store_true")
+    ap.add_argument("--nbd-serve", metavar="FILE")
+    ap.add_argument("--pid-file", default=NBD_PID)
+    ap.add_argument("--port", type=int, default=NBD_PORT)
     a = ap.parse_args()
+    if a.nbd_serve:
+        return nbd_serve(a.nbd_serve, a.pid_file, port=a.port)
 
     conf = {"journal": "/replication/_kvmdr/rkcdp", "node": socket.gethostname()}
     conf.update(S.load_json(CONF, {}) or {})
@@ -703,9 +916,12 @@ def main():
             if not remote.isdir(root):
                 raise RuntimeError("the other manager %s cannot see %s (its repository is not mounted)" % (peer, root))
             forward = SeedForward(src_ip_towards(host), host)
-        elif "ok" not in host_sh(host, "test -d %s && echo ok || true" % root):
+        else:
             # 3.2-60: the share is here, the host has none (a new install:
-            # hosts get their agent only after pairing): through this manager
+            # hosts get their agent only after pairing): through this manager.
+            # 3.2-69: also when the host has it: a host writing the file
+            # itself writes every zero onto the encrypted share; this
+            # manager's writer skips them
             nbd_store = Remote(None, run_sh=local_sh)
             forward = HostRelay(src_ip_towards(host), host)
         mon = monitor(host, vmid)

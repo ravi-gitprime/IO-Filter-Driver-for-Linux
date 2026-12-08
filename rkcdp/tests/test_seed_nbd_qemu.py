@@ -26,6 +26,8 @@ import rkseed as S  # noqa: E402
 import test_seed_qemu as Q  # noqa: E402  (QEMU harness: vm, writer, snapshot_now)
 
 Q.T = T
+# 3.2-69: the seed's own NBD writer, run as rkcdp-seed --nbd-serve
+T.NBD_SERVE_CMD = [sys.executable, os.path.join(os.path.dirname(HERE), "rkcdp-seed.py")]
 
 
 def free_port():
@@ -187,7 +189,7 @@ def run(style):
         assert not [n for n in os.listdir(nd) if n.endswith(".part")]
         assert not nbd_running() and fw.started == 1 and fw.stopped == 1
         assert not [n for n in mon("query-named-block-nodes") if n["node-name"] == T.TARGET]
-        assert any("qemu-nbd" in s for s in shell) and any("mv -n" in s for s in shell)
+        assert any("--nbd-serve" in s for s in shell) and any("mv -n" in s for s in shell)
         print("ok %-8s NBD seed == disk at job start; %d guest writes during the copy; %d MiB allocated; "
               "failed seed left nothing" % (style, before["writes_during"], used >> 20))
     finally:
@@ -317,6 +319,41 @@ def heartbeat():
     print("ok heartbeat: slow seed writes seed.json every %d s at most" % gap)
 
 
+def writer():
+    """3.2-69: the writer against real qemu-io over NBD: data lands, zeros are
+    not written (the file stays sparse), zeros over data already written are
+    written, reads match, a flush works."""
+    tmp = tempfile.mkdtemp(dir=os.environ.get("TMPDIR"))
+    try:
+        f = os.path.join(tmp, "s.raw.part")
+        subprocess.run(["truncate", "-s", "512M", f], check=True)
+        pid = os.path.join(tmp, "w.pid")
+        port = free_port()
+        subprocess.run(T.NBD_SERVE_CMD + ["--nbd-serve", f, "--pid-file", pid, "--port", str(port)], check=True)
+        uri = "nbd://127.0.0.1:%d/seed" % port
+        def io(cmd):
+            r = subprocess.run(["qemu-io", "-f", "raw", "-c", cmd, uri], capture_output=True, text=True)
+            assert r.returncode == 0 and "error" not in (r.stdout + r.stderr).lower(), (cmd, r.stdout, r.stderr)
+        io("write -P 0xab 0 1M")                 # data
+        io("write -z -u 64M 300M")               # zeros, never written: skipped
+        io("write -P 0 400M 50M")                # an all-zero WRITE: skipped
+        io("write -P 0xcd 500M 64k")             # data
+        io("write -z 500M 64k")                  # zeros over data: written
+        io("flush")
+        io("read -P 0xab 0 1M")
+        io("read -P 0 64M 300M")
+        io("read -P 0 500M 64k")
+        subprocess.run(["bash", "-c", "kill $(cat %s); while kill -0 $(cat %s) 2>/dev/null; do sleep 0.1; done" % (pid, pid)])
+        data = open(f, "rb")
+        data.seek(500 << 20)
+        assert data.read(65536) == bytes(65536), "zeros over data must be written"
+        used = os.stat(f).st_blocks * 512
+        assert used < (8 << 20), "zeros were written: %d bytes allocated" % used
+        print("ok writer: data kept, zeros skipped (%d KiB allocated of 512 MiB), zeros over data written" % (used >> 10))
+    finally:
+        shutil.rmtree(tmp)
+
+
 def cap():
     """3.2-62: the cap comes from rkcdp.conf; 0 turns it off; a bad value
     keeps the default. qemu-nbd writes through."""
@@ -325,8 +362,8 @@ def cap():
     assert T.seed_max_mbps({"seed_max_mbps": 0}) == 0
     assert T.seed_max_mbps({"seed_max_mbps": "x"}) == 100
     src = open(os.path.join(os.path.dirname(HERE), "rkcdp-seed.py")).read()
-    assert "--cache=writethrough" in src and "--cache=writeback" not in src
-    print("ok cap: seed_max_mbps from rkcdp.conf, qemu-nbd writes through")
+    assert "os.fdatasync(self.fd)" in src and "SYNC_EVERY = 64 << 20" in src
+    print("ok cap: seed_max_mbps from rkcdp.conf, the writer syncs every 64 MiB")
 
 
 def where():
@@ -364,6 +401,7 @@ if __name__ == "__main__":
     offsite()
     where()
     cap()
+    writer()
     heartbeat()
     no_leak()
     for style in ("drive", "blockdev"):
